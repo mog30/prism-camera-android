@@ -1,0 +1,69 @@
+# ==============================================================================
+# AI Agents / Orchestrators / Local Rules (MUST NOT be committed)
+# ==============================================================================
+AGENTS.md
+UI_GUIDELINES.md
+.antigravity/
+.gemini/
+.cursor/
+.cursorrules
+.claude/
+.codex/
+.windsurf/
+.agent/
+.copilot/
+.aider*
+
+# ==============================================================================
+# Gradle & Build Artifacts
+# ==============================================================================
+.gradle/
+build/
+**/build/
+gradle-app.setting
+!gradle/wrapper/gradle-wrapper.jar
+.kotlin/
+
+# ==============================================================================
+# Android / NDK / Native
+# ==============================================================================
+*.apk
+*.aab
+*.ap_
+*.aab_
+*.dex
+*.class
+bin/
+gen/
+out/
+captures/
+.navigation/
+.cxx/
+.externalNativeBuild/
+obj/
+
+# Local environment & signing
+local.properties
+*.jks
+*.keystore
+!debug.keystore
+google-services.json
+
+# ==============================================================================
+# Android Studio / IntelliJ IDEA
+# ==============================================================================
+.idea/
+*.iml
+*.ipr
+*.iws
+*.hprof
+
+# ==============================================================================
+# OS / Editors / Logs
+# ==============================================================================
+*.log
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
