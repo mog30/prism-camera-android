@@ -34,7 +34,7 @@ import com.mog30.prismcamera.core.camera.capability.CameraSize
 fun CameraPreviewSurface(
     previewSize: CameraSize,
     sensorOrientationDegrees: Int,
-    onSurfaceAvailable: (Surface, CameraSize) -> Unit,
+    onSurfaceAvailable: (Surface, CameraSize, Int, Int) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     onTapToFocus: (normalizedX: Float, normalizedY: Float) -> Unit,
     onPinchZoom: (zoomDeltaFactor: Float) -> Unit = {},
@@ -103,7 +103,10 @@ fun CameraPreviewSurface(
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 val size = latestPreviewSize
                                 holder.setFixedSize(size.width, size.height)
-                                latestOnSurfaceAvailable(holder.surface, size)
+                                val frame = holder.surfaceFrame
+                                val width = frame?.width()?.takeIf { it > 0 } ?: size.width
+                                val height = frame?.height()?.takeIf { it > 0 } ?: size.height
+                                latestOnSurfaceAvailable(holder.surface, size, width, height)
                             }
 
                             override fun surfaceChanged(
@@ -112,7 +115,15 @@ fun CameraPreviewSurface(
                                 width: Int,
                                 height: Int,
                             ) {
-                                latestOnSurfaceAvailable(holder.surface, latestPreviewSize)
+                                val size = latestPreviewSize
+                                val resolvedWidth = width.takeIf { it > 0 } ?: size.width
+                                val resolvedHeight = height.takeIf { it > 0 } ?: size.height
+                                latestOnSurfaceAvailable(
+                                    holder.surface,
+                                    size,
+                                    resolvedWidth,
+                                    resolvedHeight,
+                                )
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {

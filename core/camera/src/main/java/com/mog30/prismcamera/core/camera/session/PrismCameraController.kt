@@ -29,6 +29,7 @@ import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.SizeSelector
 import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
+import com.mog30.prismcamera.core.camera.capability.TimestampSource
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
@@ -124,6 +125,11 @@ class PrismCameraController(
     private val _slowMotionSettings = MutableStateFlow(SlowMotionSettings.DEFAULT)
     val slowMotionSettings: StateFlow<SlowMotionSettings> = _slowMotionSettings.asStateFlow()
 
+    private val _isSuperSteadyEnabled = MutableStateFlow(false)
+    val isSuperSteadyEnabled: StateFlow<Boolean> = _isSuperSteadyEnabled.asStateFlow()
+
+    val frameTimingStore = FrameTimingStore()
+
     private val _liveTelemetry = MutableStateFlow(LiveCameraTelemetry())
     val liveTelemetry: StateFlow<LiveCameraTelemetry> = _liveTelemetry.asStateFlow()
 
@@ -143,6 +149,7 @@ class PrismCameraController(
     private var currentSessionMode: CaptureSessionMode = CaptureSessionMode.AUTO_PHOTO
     private var currentProSettings: ProCameraSettings = ProCameraSettings.AUTO
     private var currentSlowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT
+    private var currentSuperSteadyEnabled: Boolean = false
     private var latestTelemetry: LiveCameraTelemetry = LiveCameraTelemetry()
     private var lastTelemetryEmitUptimeMs: Long = 0L
     private var pinnedPhysicalCameraId: String? = null
@@ -235,17 +242,38 @@ class PrismCameraController(
      */
     fun detachPreviewSurface(surface: Surface? = null) {
         cameraThread.executor.execute {
-            if (surface != null && previewSurface != null && previewSurface !== surface) {
-                return@execute
-            }
-            previewSurface = null
-            closeSessionLocked()
-            if (isOpenRequested) {
-                val logical = activeLogicalCamera
-                val lens = activeLens
-                if (logical != null && lens != null) {
-                    _sessionState.value = CameraSessionState.Opening(logical, lens)
+            detachPreviewSurfaceLocked(surface)
+        }
+    }
+
+    /**
+     * Detaches the active preview [Surface] on [CameraExecutorThread] and suspends until the
+     * [CameraCaptureSession] has closed, guaranteeing safe BufferQueue handoff to/from OpenGL EGL.
+     */
+    suspend fun detachPreviewSurfaceAndAwait(surface: Surface? = null) =
+        suspendCancellableCoroutine<Unit> { continuation ->
+            cameraThread.executor.execute {
+                try {
+                    detachPreviewSurfaceLocked(surface)
+                } finally {
+                    if (continuation.isActive) {
+                        continuation.resume(Unit)
+                    }
                 }
+            }
+        }
+
+    private fun detachPreviewSurfaceLocked(surface: Surface?) {
+        if (surface != null && previewSurface != null && previewSurface !== surface) {
+            return
+        }
+        previewSurface = null
+        closeSessionLocked()
+        if (isOpenRequested) {
+            val logical = activeLogicalCamera
+            val lens = activeLens
+            if (logical != null && lens != null) {
+                _sessionState.value = CameraSessionState.Opening(logical, lens)
             }
         }
     }
@@ -301,6 +329,10 @@ class PrismCameraController(
             if (mode != CaptureSessionMode.PRO_VIDEO && mode != CaptureSessionMode.SLOW_MOTION) {
                 isVideoRecordingActive = false
                 recordingTargetSurfaces = emptyList()
+            }
+            if (mode != CaptureSessionMode.PRO_VIDEO && currentSuperSteadyEnabled) {
+                currentSuperSteadyEnabled = false
+                _isSuperSteadyEnabled.value = false
             }
 
             val logical = activeLogicalCamera
@@ -465,6 +497,23 @@ class PrismCameraController(
                 configureCaptureSessionLocked(generation)
             } else if (captureSession != null) {
                 updateRepeatingPreviewRequestLocked(generation)
+            }
+        }
+    }
+
+    /**
+     * Toggles custom gyro/OpenGL Super-Steady stabilization (available in [CaptureSessionMode.PRO_VIDEO]).
+     * Automatically disables conflicting HAL video stabilization (`CONTROL_VIDEO_STABILIZATION_MODE_OFF`)
+     * on the live repeating request.
+     */
+    fun setSuperSteadyEnabled(enabled: Boolean) {
+        cameraThread.executor.execute {
+            val effective = enabled && currentSessionMode == CaptureSessionMode.PRO_VIDEO
+            if (currentSuperSteadyEnabled == effective) return@execute
+            currentSuperSteadyEnabled = effective
+            _isSuperSteadyEnabled.value = effective
+            if (isOpenRequested && cameraDevice != null && captureSession != null) {
+                updateRepeatingPreviewRequestLocked(sessionGeneration.get())
             }
         }
     }
@@ -860,14 +909,36 @@ class PrismCameraController(
     fun close() {
         sessionGeneration.incrementAndGet()
         cameraThread.executor.execute {
-            isOpenRequested = false
-            isVideoRecordingActive = false
-            recordingTargetSurfaces = emptyList()
-            completePendingSessionCallbacksLocked(success = false)
-            clearTapToFocusStateLocked()
-            closeSessionAndDeviceLocked()
-            _sessionState.value = CameraSessionState.Closed
+            closeInternalLocked()
         }
+    }
+
+    /**
+     * Closes the active [CameraCaptureSession] and [CameraDevice] on [CameraExecutorThread] and
+     * suspends until teardown finishes so downstream GL / SurfaceTexture resources can release safely.
+     */
+    suspend fun closeAndAwait() = suspendCancellableCoroutine<Unit> { continuation ->
+        sessionGeneration.incrementAndGet()
+        cameraThread.executor.execute {
+            try {
+                closeInternalLocked()
+            } finally {
+                if (continuation.isActive) {
+                    continuation.resume(Unit)
+                }
+            }
+        }
+    }
+
+    private fun closeInternalLocked() {
+        isOpenRequested = false
+        isVideoRecordingActive = false
+        recordingTargetSurfaces = emptyList()
+        frameTimingStore.clear()
+        completePendingSessionCallbacksLocked(success = false)
+        clearTapToFocusStateLocked()
+        closeSessionAndDeviceLocked()
+        _sessionState.value = CameraSessionState.Closed
     }
 
     /**
@@ -1347,6 +1418,7 @@ class PrismCameraController(
         ultraHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens),
         slowMotionConfig = resolveSlowMotionConfigLocked(logical, lens),
         isRecordingActive = isVideoRecordingActive,
+        isSuperSteadyEnabled = currentSuperSteadyEnabled,
     )
 
     private fun restoreContinuousPreviewLocked(generation: Long) {
@@ -1429,6 +1501,7 @@ class PrismCameraController(
                     _sessionState.value = current.copy(activePhysicalCameraId = reportedPhysicalId)
                 }
 
+                recordFrameTimingLocked(result, reportedPhysicalId)
                 updateTelemetryIfDueLocked(result)
 
                 for (observer in captureResultObservers) {
@@ -1436,6 +1509,31 @@ class PrismCameraController(
                 }
             }
         }
+
+    private fun recordFrameTimingLocked(
+        result: TotalCaptureResult,
+        reportedPhysicalId: String?,
+    ) {
+        val sensorTimestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+        val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+        val rollingSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW) ?: 0L
+        val tsSource = activeLogicalCamera?.opticalIntrinsics?.timestampSource ?: TimestampSource.UNKNOWN
+        val clockOffsetNs = if (tsSource == TimestampSource.REALTIME) {
+            0L
+        } else {
+            SystemClock.elapsedRealtimeNanos() - SystemClock.uptimeMillis() * 1_000_000L
+        }
+
+        frameTimingStore.record(
+            sensorTimestampNs = sensorTimestampNs,
+            timestampSource = tsSource,
+            clockOffsetToRealtimeNs = clockOffsetNs,
+            exposureTimeNs = exposureNs,
+            rollingShutterSkewNs = rollingSkewNs,
+            zoomRatio = currentZoomRatio,
+            activePhysicalCameraId = reportedPhysicalId ?: activeLens?.physicalCameraId,
+        )
+    }
 
     private fun updateTelemetryIfDueLocked(result: TotalCaptureResult) {
         val nowMs = SystemClock.elapsedRealtime()

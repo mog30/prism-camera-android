@@ -21,6 +21,14 @@ android {
 }
 
 dependencies {
+    implementation(project(":core:camera"))
+    implementation(project(":core:sensors"))
+
     implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.kotlinx.coroutines.android)
+
+    implementation(platform(libs.koin.bom))
+    implementation(libs.koin.android)
+
     testImplementation(libs.junit)
 }

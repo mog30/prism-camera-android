@@ -52,6 +52,8 @@ data class ViewfinderUiState(
     val isHighResAvailable: Boolean = false,
     val isHighResEnabled: Boolean = false,
     val highResBadgeLabel: String? = null,
+    val isSuperSteadyAvailable: Boolean = false,
+    val isSuperSteadyEnabled: Boolean = false,
     val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
     val slowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT,
     val resolvedSlowMotion: ResolvedSlowMotionConfig? = null,

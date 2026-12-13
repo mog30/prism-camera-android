@@ -24,6 +24,7 @@ data class ResolvedCaptureParams(
     val targetFpsRange: IntRange? = null,
     val previewSensorPixelMode: SensorPixelMode = SensorPixelMode.DEFAULT,
     val captureSensorPixelMode: SensorPixelMode = SensorPixelMode.DEFAULT,
+    val disableHalEis: Boolean = false,
 ) {
     val usesHighResCapture: Boolean
         get() = captureSensorPixelMode == SensorPixelMode.MAXIMUM_RESOLUTION
@@ -51,6 +52,7 @@ object ProRequestResolver {
         ultraHighRes: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
         slowMotionConfig: ResolvedSlowMotionConfig? = null,
         isRecordingActive: Boolean = false,
+        isSuperSteadyEnabled: Boolean = false,
     ): ResolvedCaptureParams {
         if (mode == CaptureSessionMode.SLOW_MOTION) {
             val hsFpsRange = if (isRecordingActive) {
@@ -64,6 +66,7 @@ object ProRequestResolver {
                 targetFpsRange = hsFpsRange,
                 previewSensorPixelMode = SensorPixelMode.DEFAULT,
                 captureSensorPixelMode = SensorPixelMode.DEFAULT,
+                disableHalEis = false,
             )
         }
 
@@ -172,6 +175,7 @@ object ProRequestResolver {
             targetFpsRange = targetFpsRange,
             previewSensorPixelMode = previewPixelMode,
             captureSensorPixelMode = capturePixelMode,
+            disableHalEis = isVideoMode && isSuperSteadyEnabled,
         )
     }
 }

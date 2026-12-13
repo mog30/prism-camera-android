@@ -156,6 +156,7 @@ fun ViewfinderRoute(
         onSwitchFacing = viewModel::onSwitchFacing,
         onCycleFlashMode = viewModel::onCycleFlashMode,
         onToggleHighRes = viewModel::onToggleHighRes,
+        onToggleSuperSteady = viewModel::onToggleSuperSteady,
         onSelectMode = viewModel::onSelectMode,
         onSelectSlowMotionRatio = viewModel::onSelectSlowMotionRatio,
         onSetSlowMotionFpsMode = viewModel::onSetSlowMotionFpsMode,
@@ -178,7 +179,7 @@ fun ViewfinderRoute(
 private fun ViewfinderScreen(
     uiState: ViewfinderUiState,
     isPortrait: Boolean,
-    onSurfaceAvailable: (android.view.Surface, com.mog30.prismcamera.core.camera.capability.CameraSize) -> Unit,
+    onSurfaceAvailable: (android.view.Surface, com.mog30.prismcamera.core.camera.capability.CameraSize, Int, Int) -> Unit,
     onSurfaceDestroyed: (android.view.Surface) -> Unit,
     onTapToFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
@@ -186,6 +187,7 @@ private fun ViewfinderScreen(
     onSwitchFacing: () -> Unit,
     onCycleFlashMode: () -> Unit,
     onToggleHighRes: () -> Unit,
+    onToggleSuperSteady: () -> Unit,
     onSelectMode: (CameraMode) -> Unit,
     onSelectSlowMotionRatio: (SlowMotionRatio) -> Unit,
     onSetSlowMotionFpsMode: (SlowMotionFpsMode) -> Unit,
@@ -267,10 +269,13 @@ private fun ViewfinderScreen(
                 isHighResAvailable = uiState.isHighResAvailable,
                 isHighResEnabled = uiState.isHighResEnabled,
                 highResBadgeLabel = uiState.highResBadgeLabel,
+                isSuperSteadyAvailable = uiState.isSuperSteadyAvailable,
+                isSuperSteadyEnabled = uiState.isSuperSteadyEnabled,
                 slowMoHudLabel = slowMoHudLabel,
                 controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
                 onCycleFlashMode = onCycleFlashMode,
                 onToggleHighRes = onToggleHighRes,
+                onToggleSuperSteady = onToggleSuperSteady,
             )
 
             AnimatedVisibility(

@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.VideoStable
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -101,10 +102,13 @@ fun TopCameraHudBar(
     isHighResAvailable: Boolean,
     isHighResEnabled: Boolean,
     highResBadgeLabel: String?,
+    isSuperSteadyAvailable: Boolean,
+    isSuperSteadyEnabled: Boolean,
     slowMoHudLabel: String?,
     controlsLocked: Boolean,
     onCycleFlashMode: () -> Unit,
     onToggleHighRes: () -> Unit,
+    onToggleSuperSteady: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val flashIcon = when (flashMode) {
@@ -158,6 +162,29 @@ fun TopCameraHudBar(
                     )
                 }
             }
+
+            if (isSuperSteadyAvailable) {
+                FilledIconToggleButton(
+                    checked = isSuperSteadyEnabled,
+                    enabled = !controlsLocked,
+                    onCheckedChange = { onToggleSuperSteady() },
+                    shapes = IconButtonDefaults.toggleableShapes(),
+                    modifier = Modifier.size(
+                        IconButtonDefaults.smallContainerSize(
+                            widthOption = IconButtonDefaults.IconButtonWidthOption.Uniform,
+                        ),
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VideoStable,
+                        contentDescription = if (isSuperSteadyEnabled) {
+                            "Super-Steady on"
+                        } else {
+                            "Super-Steady off"
+                        },
+                    )
+                }
+            }
         }
 
         Surface(
@@ -178,6 +205,13 @@ fun TopCameraHudBar(
                 if (isHighResEnabled) {
                     Text(
                         text = "HI-RES",
+                        style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (isSuperSteadyEnabled) {
+                    Text(
+                        text = "STEADY",
                         style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                         color = MaterialTheme.colorScheme.primary,
                     )

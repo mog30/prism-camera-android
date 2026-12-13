@@ -57,6 +57,7 @@ data class PhysicalLensInfo(
     val proCapabilities: ProCapabilities = ProCapabilities.EMPTY,
     val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
     val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
+    val opticalIntrinsics: CameraOpticalIntrinsics = CameraOpticalIntrinsics.DEFAULT,
 )
 
 data class LogicalCameraInfo(
@@ -74,6 +75,7 @@ data class LogicalCameraInfo(
     val proCapabilities: ProCapabilities = ProCapabilities.EMPTY,
     val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
     val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
+    val opticalIntrinsics: CameraOpticalIntrinsics = CameraOpticalIntrinsics.DEFAULT,
 )
 
 data class CameraInventory(

@@ -66,8 +66,16 @@ class ProVideoCaptureEngine(
     private var activeRecorder: MediaRecorder? = null
     private var activeEntry: PendingVideoEntry? = null
     private var activeSpec: VideoRecordingSpec? = null
+    private var activeRoutedViaExternalPipeline: Boolean = false
     private var recordingStartUptimeMs: Long = 0L
     private var tickerJob: Job? = null
+
+    @Volatile
+    private var externalSurfaceRouter: VideoRecordingSurfaceRouter? = null
+
+    fun setExternalSurfaceRouter(router: VideoRecordingSurfaceRouter?) {
+        externalSurfaceRouter = router
+    }
 
     val isRecordingOrBusy: Boolean
         get() = _recordingState.value !is VideoRecordingState.Idle
@@ -108,18 +116,29 @@ class ProVideoCaptureEngine(
             pendingEntry = mediaStoreVideoSaver.createPendingVideo(isSlowMotion = spec.isSlowMotion)
             recorder = prepareMediaRecorder(spec, pendingEntry)
 
-            val sessionReady = cameraController.configureRecordingTargets(
-                surfaces = listOf(
-                    AuxiliarySurfaceSpec(
-                        surface = recorder.surface,
-                        sensorPixelMode = spec.sensorPixelMode,
+            val router = externalSurfaceRouter?.takeIf {
+                it.isExternalPipelineActive && !spec.isSlowMotion
+            }
+            val sessionReady = if (router != null) {
+                router.attachRecordingSurface(
+                    surface = recorder.surface,
+                    width = spec.size.width,
+                    height = spec.size.height,
+                )
+            } else {
+                cameraController.configureRecordingTargets(
+                    surfaces = listOf(
+                        AuxiliarySurfaceSpec(
+                            surface = recorder.surface,
+                            sensorPixelMode = spec.sensorPixelMode,
+                        ),
                     ),
-                ),
-                isRecording = true,
-                reconfigureSession = true,
-            )
+                    isRecording = true,
+                    reconfigureSession = true,
+                )
+            }
             if (!sessionReady) {
-                throw IllegalStateException("Failed to configure CameraCaptureSession with video surface")
+                throw IllegalStateException("Failed to attach video recording surface")
             }
 
             withContext(Dispatchers.IO) {
@@ -129,6 +148,7 @@ class ProVideoCaptureEngine(
             activeRecorder = recorder
             activeEntry = pendingEntry
             activeSpec = spec
+            activeRoutedViaExternalPipeline = router != null
             recordingStartUptimeMs = SystemClock.elapsedRealtime()
 
             _recordingState.value = VideoRecordingState.Recording(
@@ -141,6 +161,10 @@ class ProVideoCaptureEngine(
             startDurationTicker()
             Result.success(Unit)
         } catch (t: Throwable) {
+            val router = externalSurfaceRouter
+            if (router?.isExternalPipelineActive == true) {
+                runCatching { router.detachRecordingSurface() }
+            }
             runCatching {
                 cameraController.configureRecordingTargets(
                     surfaces = emptyList(),
@@ -170,14 +194,18 @@ class ProVideoCaptureEngine(
 
         val elapsedMs = (SystemClock.elapsedRealtime() - recordingStartUptimeMs).coerceAtLeast(0L)
 
-        // Detach the recorder surface from CameraCaptureSession FIRST so Camera2 stops queuing
-        // frames before MediaRecorder.stop() finalizes the MP4 container.
-        runCatching {
-            cameraController.configureRecordingTargets(
-                surfaces = emptyList(),
-                isRecording = false,
-                reconfigureSession = true,
-            )
+        // Detach the recorder surface FIRST (either from GL pipeline or CameraCaptureSession)
+        // so frames stop queuing before MediaRecorder.stop() finalizes the MP4 container.
+        if (activeRoutedViaExternalPipeline) {
+            runCatching { externalSurfaceRouter?.detachRecordingSurface() }
+        } else {
+            runCatching {
+                cameraController.configureRecordingTargets(
+                    surfaces = emptyList(),
+                    isRecording = false,
+                    reconfigureSession = true,
+                )
+            }
         }
 
         val stopResult = withContext(Dispatchers.IO) {
@@ -292,6 +320,7 @@ class ProVideoCaptureEngine(
         activeRecorder = null
         activeEntry = null
         activeSpec = null
+        activeRoutedViaExternalPipeline = false
         recordingStartUptimeMs = 0L
     }
 

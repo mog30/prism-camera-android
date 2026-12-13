@@ -5,6 +5,7 @@ import android.view.Surface
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mog30.prismcamera.core.camera.capability.CameraInventory
+import com.mog30.prismcamera.core.camera.capability.CameraOpticalIntrinsics
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
 import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
@@ -23,6 +24,8 @@ import com.mog30.prismcamera.core.camera.request.FlashMode
 import com.mog30.prismcamera.core.camera.request.ProCameraSettings
 import com.mog30.prismcamera.core.camera.session.CameraSessionState
 import com.mog30.prismcamera.core.camera.session.PrismCameraController
+import com.mog30.prismcamera.core.gl.pipeline.CameraGlPipeline
+import com.mog30.prismcamera.core.sensors.engine.CameraMotionSensorEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -33,6 +36,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
@@ -51,24 +56,57 @@ class ViewfinderViewModel(
     private val cameraController: PrismCameraController,
     private val captureEngine: AutoPhotoCaptureEngine,
     private val videoCaptureEngine: ProVideoCaptureEngine,
+    private val sensorEngine: CameraMotionSensorEngine,
+    private val glPipeline: CameraGlPipeline,
 ) : ViewModel() {
 
     private val localState = MutableStateFlow(LocalViewfinderState())
     private val focusTokenCounter = AtomicLong(0L)
+    private val pipelineMutex = Mutex()
     private var focusClearJob: Job? = null
     private var statusClearJob: Job? = null
+
+    private var displaySurface: Surface? = null
+    private var displayPreviewSize: CameraSize = CameraSize(1920, 1440)
+    private var displaySurfaceWidth: Int = 0
+    private var displaySurfaceHeight: Int = 0
+
+    @Volatile
+    private var isGlPipelineActive: Boolean = false
+
+    init {
+        viewModelScope.launch {
+            cameraController.sessionState.collect { sessionState ->
+                val streaming = sessionState as? CameraSessionState.Streaming ?: return@collect
+                if (isGlPipelineActive) {
+                    sensorEngine.updateCameraGeometry(
+                        sensorOrientationDegrees = streaming.sensorOrientation,
+                        isFrontFacing = streaming.logicalCamera.facing == LensFacing.FRONT,
+                    )
+                    glPipeline.updateOpticalContext(
+                        intrinsics = streaming.activeLens.opticalIntrinsics,
+                        zoomRatio = streaming.zoomRatio,
+                        stabilizationActive = cameraController.isSuperSteadyEnabled.value,
+                    )
+                    glPipeline.updateInputBufferSize(streaming.previewSize)
+                }
+            }
+        }
+    }
 
     private val settingsStreams = combine(
         cameraController.sessionMode,
         cameraController.flashMode,
         cameraController.proSettings,
         cameraController.slowMotionSettings,
-    ) { sessionMode, flashMode, proSettings, slowMotionSettings ->
+        cameraController.isSuperSteadyEnabled,
+    ) { sessionMode, flashMode, proSettings, slowMotionSettings, isSuperSteadyEnabled ->
         CameraSettingsStreams(
             sessionMode = sessionMode,
             flashMode = flashMode,
             proSettings = proSettings,
             slowMotionSettings = slowMotionSettings,
+            isSuperSteadyEnabled = isSuperSteadyEnabled,
         )
     }
 
@@ -84,6 +122,7 @@ class ViewfinderViewModel(
             flashMode = settings.flashMode,
             proSettings = settings.proSettings,
             slowMotionSettings = settings.slowMotionSettings,
+            isSuperSteadyEnabled = settings.isSuperSteadyEnabled,
         )
     }
 
@@ -154,6 +193,8 @@ class ViewfinderViewModel(
             isVideoMode -> effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
             else -> effectiveHighRes.primaryPhotoBadgeLabel
         }
+        val isSuperSteadyAvailable = isVideoMode && sensorEngine.isGyroscopeAvailable
+        val isSuperSteadyEnabled = isSuperSteadyAvailable && camera.isSuperSteadyEnabled
 
         val highSpeedCapabilities = if (activeLogical != null && activeLens != null) {
             HighSpeedFilter.effectiveCapabilities(activeLogical, activeLens)
@@ -205,6 +246,8 @@ class ViewfinderViewModel(
             isHighResAvailable = isHighResAvailable,
             isHighResEnabled = isHighResEnabled,
             highResBadgeLabel = highResBadgeLabel,
+            isSuperSteadyAvailable = isSuperSteadyAvailable,
+            isSuperSteadyEnabled = isSuperSteadyEnabled,
             highSpeedCapabilities = highSpeedCapabilities,
             slowMotionSettings = camera.slowMotionSettings,
             resolvedSlowMotion = resolvedSlowMotion,
@@ -242,26 +285,62 @@ class ViewfinderViewModel(
     }
 
     fun onPause() {
-        if (videoCaptureEngine.isRecordingOrBusy) {
-            viewModelScope.launch {
-                withContext(NonCancellable) {
-                    videoCaptureEngine.stopIfRecording()
-                    cameraController.close()
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                pipelineMutex.withLock {
+                    if (videoCaptureEngine.isRecordingOrBusy) {
+                        videoCaptureEngine.stopIfRecording()
+                    }
+                    videoCaptureEngine.setExternalSurfaceRouter(null)
+                    cameraController.closeAndAwait()
+                    glPipeline.stopAndRelease()
+                    isGlPipelineActive = false
+                    sensorEngine.stop()
                     captureEngine.closeImageReader()
                 }
             }
-        } else {
-            cameraController.close()
-            captureEngine.closeImageReader()
         }
     }
 
-    fun onSurfaceAvailable(surface: Surface, previewSize: CameraSize) {
-        cameraController.attachPreviewSurface(surface, previewSize)
+    fun onSurfaceAvailable(
+        surface: Surface,
+        previewSize: CameraSize,
+        surfaceWidth: Int,
+        surfaceHeight: Int,
+    ) {
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                displaySurface = surface
+                displayPreviewSize = previewSize
+                displaySurfaceWidth = surfaceWidth
+                displaySurfaceHeight = surfaceHeight
+                if (isGlPipelineActive) {
+                    glPipeline.updateInputBufferSize(previewSize)
+                    glPipeline.setDisplaySurface(surface, surfaceWidth, surfaceHeight)
+                } else {
+                    cameraController.attachPreviewSurface(surface, previewSize)
+                }
+            }
+        }
     }
 
     fun onSurfaceDestroyed(surface: Surface) {
-        cameraController.detachPreviewSurface(surface)
+        viewModelScope.launch {
+            withContext(NonCancellable) {
+                pipelineMutex.withLock {
+                    if (displaySurface === surface) {
+                        displaySurface = null
+                        displaySurfaceWidth = 0
+                        displaySurfaceHeight = 0
+                    }
+                    if (isGlPipelineActive) {
+                        glPipeline.setDisplaySurface(null, 0, 0)
+                    } else {
+                        cameraController.detachPreviewSurface(surface)
+                    }
+                }
+            }
+        }
     }
 
     fun onSelectLens(lens: PhysicalLensInfo) {
@@ -292,7 +371,35 @@ class ViewfinderViewModel(
 
     fun onSelectMode(mode: CameraMode) {
         if (videoCaptureEngine.isRecordingOrBusy) return
-        cameraController.setSessionMode(mode.sessionMode)
+        if (isGlPipelineActive && mode != CameraMode.PRO_VIDEO) {
+            viewModelScope.launch {
+                pipelineMutex.withLock {
+                    if (isGlPipelineActive) {
+                        deactivateSuperSteadyLocked(reattachDirectSurface = true)
+                    }
+                    cameraController.setSessionMode(mode.sessionMode)
+                }
+            }
+        } else {
+            cameraController.setSessionMode(mode.sessionMode)
+        }
+    }
+
+    fun onToggleSuperSteady() {
+        val state = uiState.value
+        if (!state.isSuperSteadyAvailable || videoCaptureEngine.isRecordingOrBusy || captureEngine.isCapturing.value) {
+            return
+        }
+        val enable = !state.isSuperSteadyEnabled
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                if (enable) {
+                    activateSuperSteadyLocked()
+                } else {
+                    deactivateSuperSteadyLocked(reattachDirectSurface = true)
+                }
+            }
+        }
     }
 
     fun onToggleHighRes() {
@@ -413,19 +520,91 @@ class ViewfinderViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        videoCaptureEngine.setExternalSurfaceRouter(null)
+        glPipeline.stopAndRelease()
+        isGlPipelineActive = false
+        sensorEngine.stop()
         captureEngine.detach()
         cameraController.close()
     }
 
     private fun startCameraPipeline() {
         viewModelScope.launch {
-            runCatching {
-                cameraController.loadInventory()
-                captureEngine.attach()
-                cameraController.openCamera()
-                captureEngine.refreshLatestGalleryUri()
-            }.onFailure { error ->
-                showTransientStatus(error.message ?: "Unable to initialize camera")
+            pipelineMutex.withLock {
+                runCatching {
+                    cameraController.loadInventory()
+                    captureEngine.attach()
+                    val shouldResumeSuperSteady = cameraController.isSuperSteadyEnabled.value &&
+                        cameraController.sessionMode.value == CaptureSessionMode.PRO_VIDEO &&
+                        sensorEngine.isGyroscopeAvailable
+                    if (shouldResumeSuperSteady) {
+                        activateSuperSteadyLocked()
+                    } else {
+                        displaySurface?.takeIf(Surface::isValid)?.let { surf ->
+                            cameraController.attachPreviewSurface(surf, displayPreviewSize)
+                        }
+                    }
+                    cameraController.openCamera()
+                    captureEngine.refreshLatestGalleryUri()
+                }.onFailure { error ->
+                    showTransientStatus(error.message ?: "Unable to initialize camera")
+                }
+            }
+        }
+    }
+
+    private suspend fun activateSuperSteadyLocked() {
+        val streaming = cameraController.sessionState.value as? CameraSessionState.Streaming
+        val ui = uiState.value
+        val sensorOrientation = streaming?.sensorOrientation ?: ui.sensorOrientation
+        val isFrontFacing = (streaming?.logicalCamera?.facing ?: ui.activeFacing) == LensFacing.FRONT
+        val intrinsics = streaming?.activeLens?.opticalIntrinsics
+            ?: ui.activeLens?.opticalIntrinsics
+            ?: CameraOpticalIntrinsics.DEFAULT
+        val zoomRatio = streaming?.zoomRatio ?: ui.zoomRatio
+        val previewSize = streaming?.previewSize ?: ui.previewSize
+
+        val started = sensorEngine.start(
+            sensorOrientationDegrees = sensorOrientation,
+            isFrontFacing = isFrontFacing,
+        )
+        if (!started) {
+            showTransientStatus("Gyroscope unavailable for Super-Steady")
+            return
+        }
+
+        if (!isGlPipelineActive) {
+            cameraController.detachPreviewSurfaceAndAwait(displaySurface)
+        }
+
+        cameraController.setSuperSteadyEnabled(true)
+        glPipeline.updateOpticalContext(
+            intrinsics = intrinsics,
+            zoomRatio = zoomRatio,
+            stabilizationActive = true,
+        )
+        isGlPipelineActive = true
+        videoCaptureEngine.setExternalSurfaceRouter(glPipeline)
+        glPipeline.start(previewSize) { glInputSurface, size ->
+            cameraController.attachPreviewSurface(glInputSurface, size)
+        }
+        displaySurface?.takeIf(Surface::isValid)?.let { surf ->
+            val width = displaySurfaceWidth.takeIf { it > 0 } ?: previewSize.width
+            val height = displaySurfaceHeight.takeIf { it > 0 } ?: previewSize.height
+            glPipeline.setDisplaySurface(surf, width, height)
+        }
+    }
+
+    private suspend fun deactivateSuperSteadyLocked(reattachDirectSurface: Boolean) {
+        videoCaptureEngine.setExternalSurfaceRouter(null)
+        cameraController.setSuperSteadyEnabled(false)
+        cameraController.detachPreviewSurfaceAndAwait()
+        glPipeline.stopAndRelease()
+        isGlPipelineActive = false
+        sensorEngine.stop()
+        if (reattachDirectSurface) {
+            displaySurface?.takeIf(Surface::isValid)?.let { surf ->
+                cameraController.attachPreviewSurface(surf, displayPreviewSize)
             }
         }
     }
@@ -446,6 +625,7 @@ class ViewfinderViewModel(
         val flashMode: FlashMode,
         val proSettings: ProCameraSettings,
         val slowMotionSettings: SlowMotionSettings,
+        val isSuperSteadyEnabled: Boolean,
     )
 
     private data class PrimaryCameraStreams(
@@ -455,6 +635,7 @@ class ViewfinderViewModel(
         val flashMode: FlashMode,
         val proSettings: ProCameraSettings,
         val slowMotionSettings: SlowMotionSettings,
+        val isSuperSteadyEnabled: Boolean,
     )
 
     private data class CaptureStreamsSnapshot(

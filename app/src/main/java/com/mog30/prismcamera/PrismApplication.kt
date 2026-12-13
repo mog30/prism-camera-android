@@ -2,6 +2,8 @@ package com.mog30.prismcamera
 
 import android.app.Application
 import com.mog30.prismcamera.core.camera.di.cameraModule
+import com.mog30.prismcamera.core.gl.di.glModule
+import com.mog30.prismcamera.core.sensors.di.sensorsModule
 import com.mog30.prismcamera.di.appModule
 import com.mog30.prismcamera.feature.pro.di.proModule
 import com.mog30.prismcamera.feature.viewfinder.di.viewfinderModule
@@ -16,6 +18,8 @@ class PrismApplication : Application() {
             modules(
                 appModule,
                 cameraModule,
+                sensorsModule,
+                glModule,
                 proModule,
                 viewfinderModule,
             )

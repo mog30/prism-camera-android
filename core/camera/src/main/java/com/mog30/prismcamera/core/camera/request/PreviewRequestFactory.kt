@@ -133,6 +133,7 @@ class PreviewRequestFactory {
         if (enableOpticalStabilization) {
             applyOpticalStabilization(builder, characteristics)
         }
+        applyVideoStabilization(builder, characteristics, resolvedPro)
     }
 
     private fun applySensorPixelMode(
@@ -343,6 +344,23 @@ class PreviewRequestFactory {
             builder.set(
                 CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
+            )
+        }
+    }
+
+    private fun applyVideoStabilization(
+        builder: CaptureRequest.Builder,
+        characteristics: CameraCharacteristics,
+        resolvedPro: ResolvedCaptureParams,
+    ) {
+        if (!resolvedPro.disableHalEis) return
+        val eisModes =
+            characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                ?: return
+        if (CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF in eisModes) {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
             )
         }
     }

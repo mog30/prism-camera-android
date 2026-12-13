@@ -139,6 +139,7 @@ class CameraCapabilityInspector(
             aeFpsRanges = fpsRanges,
         )
         val highSpeedCapabilities = characteristics.extractHighSpeedCapabilities(capabilities)
+        val opticalIntrinsics = characteristics.extractOpticalIntrinsics()
 
         return LogicalCameraInfo(
             cameraId = cameraId,
@@ -155,6 +156,7 @@ class CameraCapabilityInspector(
             proCapabilities = proCapabilities,
             ultraHighResCapabilities = logicalUltraHighRes,
             highSpeedCapabilities = highSpeedCapabilities,
+            opticalIntrinsics = opticalIntrinsics,
         )
     }
 
@@ -207,6 +209,7 @@ class CameraCapabilityInspector(
             requiresPhysicalPinning = !logicalSupportsUltraHighRes && physicalCameraId != logicalCameraId,
         )
         val highSpeedCapabilities = characteristics.extractHighSpeedCapabilities(capabilities)
+        val opticalIntrinsics = characteristics.extractOpticalIntrinsics()
 
         return PhysicalLensInfo(
             physicalCameraId = physicalCameraId,
@@ -228,6 +231,7 @@ class CameraCapabilityInspector(
             proCapabilities = proCapabilities,
             ultraHighResCapabilities = ultraHighRes,
             highSpeedCapabilities = highSpeedCapabilities,
+            opticalIntrinsics = opticalIntrinsics,
         )
     }
 
@@ -408,6 +412,39 @@ class CameraCapabilityInspector(
         return HighSpeedCapabilities(
             isSupported = true,
             profiles = profiles,
+        )
+    }
+
+    private fun CameraCharacteristics.extractOpticalIntrinsics(): CameraOpticalIntrinsics {
+        val tsSource = when (get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)) {
+            CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME -> TimestampSource.REALTIME
+            else -> TimestampSource.UNKNOWN
+        }
+        val activeArray = get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val activeWidth = activeArray?.width() ?: 0
+        val activeHeight = activeArray?.height() ?: 0
+
+        val calibration = get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+        if (calibration != null) {
+            OpticalIntrinsicsCalculator.fromHalCalibration(
+                calibration = calibration,
+                activeWidth = activeWidth,
+                activeHeight = activeHeight,
+                timestampSource = tsSource,
+            )?.let { return it }
+        }
+
+        val focalLength = get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            ?.firstOrNull()
+            ?: 0f
+        val physicalSize = get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        return OpticalIntrinsicsCalculator.fromPhysicalSensor(
+            focalLengthMm = focalLength,
+            sensorWidthMm = physicalSize?.width ?: 0f,
+            sensorHeightMm = physicalSize?.height ?: 0f,
+            activeWidth = activeWidth,
+            activeHeight = activeHeight,
+            timestampSource = tsSource,
         )
     }
 

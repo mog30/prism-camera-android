@@ -55,6 +55,8 @@ android {
 
 dependencies {
     implementation(project(":core:camera"))
+    implementation(project(":core:gl"))
+    implementation(project(":core:sensors"))
     implementation(project(":core:ui"))
     implementation(project(":feature:viewfinder"))
     implementation(project(":feature:pro"))
