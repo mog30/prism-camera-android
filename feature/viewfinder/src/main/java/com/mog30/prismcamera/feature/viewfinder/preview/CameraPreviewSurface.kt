@@ -5,6 +5,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +37,7 @@ fun CameraPreviewSurface(
     onSurfaceAvailable: (Surface, CameraSize) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     onTapToFocus: (normalizedX: Float, normalizedY: Float) -> Unit,
+    onPinchZoom: (zoomDeltaFactor: Float) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val configuration = LocalConfiguration.current
@@ -45,6 +47,7 @@ fun CameraPreviewSurface(
     val latestOnSurfaceAvailable by rememberUpdatedState(onSurfaceAvailable)
     val latestOnSurfaceDestroyed by rememberUpdatedState(onSurfaceDestroyed)
     val latestOnTapToFocus by rememberUpdatedState(onTapToFocus)
+    val latestOnPinchZoom by rememberUpdatedState(onPinchZoom)
 
     // Sensor frames are usually landscape (e.g. 1920x1440 with sensorOrientation=90/270).
     // Swap dimensions when display orientation and sensor orientation are orthogonal.
@@ -80,6 +83,13 @@ fun CameraPreviewSurface(
                             val normX = (offset.x / width.toFloat()).coerceIn(0f, 1f)
                             val normY = (offset.y / height.toFloat()).coerceIn(0f, 1f)
                             latestOnTapToFocus(normX, normY)
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, _, zoom, _ ->
+                        if (zoom != 1f) {
+                            latestOnPinchZoom(zoom)
                         }
                     }
                 },

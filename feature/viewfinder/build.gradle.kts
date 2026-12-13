@@ -28,6 +28,7 @@ android {
 dependencies {
     implementation(project(":core:camera"))
     implementation(project(":core:ui"))
+    implementation(project(":feature:pro"))
 
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)

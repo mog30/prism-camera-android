@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.media.MediaRecorder
 import android.view.SurfaceHolder
 
 class CameraCapabilityInspector(
@@ -63,6 +64,15 @@ class CameraCapabilityInspector(
         val jpegSizes = characteristics.extractJpegSizes()
         if (previewSizes.isEmpty()) return null
 
+        val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower..it.upper }
+            .orEmpty()
+        val logicalUltraHighRes = characteristics.extractUltraHighResCapabilities(
+            capabilities = capabilities,
+            aeFpsRanges = fpsRanges,
+            requiresPhysicalPinning = false,
+        )
+
         val isLogicalMultiCamera =
             CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in capabilities
         val rawPhysicalIds = if (isLogicalMultiCamera) {
@@ -84,6 +94,7 @@ class CameraCapabilityInspector(
                     characteristics = physChars,
                     fallbackPreviewSizes = previewSizes,
                     fallbackJpegSizes = jpegSizes,
+                    logicalSupportsUltraHighRes = logicalUltraHighRes.isSupported,
                 )
             }
         } else {
@@ -95,6 +106,7 @@ class CameraCapabilityInspector(
                     characteristics = characteristics,
                     fallbackPreviewSizes = previewSizes,
                     fallbackJpegSizes = jpegSizes,
+                    logicalSupportsUltraHighRes = logicalUltraHighRes.isSupported,
                 ),
             )
         }
@@ -109,6 +121,7 @@ class CameraCapabilityInspector(
                         characteristics = characteristics,
                         fallbackPreviewSizes = previewSizes,
                         fallbackJpegSizes = jpegSizes,
+                        logicalSupportsUltraHighRes = logicalUltraHighRes.isSupported,
                     ),
                 )
             },
@@ -120,11 +133,11 @@ class CameraCapabilityInspector(
             ?.let { it.lower..it.upper }
             ?: (1f..1f)
 
-        val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.map { it.lower..it.upper }
-            .orEmpty()
-
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val proCapabilities = characteristics.extractProCapabilities(
+            capabilities = capabilities,
+            aeFpsRanges = fpsRanges,
+        )
 
         return LogicalCameraInfo(
             cameraId = cameraId,
@@ -138,6 +151,8 @@ class CameraCapabilityInspector(
             supportedAeFpsRanges = fpsRanges,
             physicalLenses = normalizedLenses,
             defaultLens = defaultLens,
+            proCapabilities = proCapabilities,
+            ultraHighResCapabilities = logicalUltraHighRes,
         )
     }
 
@@ -148,6 +163,7 @@ class CameraCapabilityInspector(
         characteristics: CameraCharacteristics,
         fallbackPreviewSizes: List<CameraSize>,
         fallbackJpegSizes: List<CameraSize>,
+        logicalSupportsUltraHighRes: Boolean,
     ): PhysicalLensInfo {
         val focalLength = characteristics
             .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
@@ -176,6 +192,18 @@ class CameraCapabilityInspector(
 
         val previewSizes = characteristics.extractPreviewSizes().ifEmpty { fallbackPreviewSizes }
         val jpegSizes = characteristics.extractJpegSizes().ifEmpty { fallbackJpegSizes }
+        val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.map { it.lower..it.upper }
+            .orEmpty()
+        val proCapabilities = characteristics.extractProCapabilities(
+            capabilities = capabilities,
+            aeFpsRanges = fpsRanges,
+        )
+        val ultraHighRes = characteristics.extractUltraHighResCapabilities(
+            capabilities = capabilities,
+            aeFpsRanges = fpsRanges,
+            requiresPhysicalPinning = !logicalSupportsUltraHighRes && physicalCameraId != logicalCameraId,
+        )
 
         return PhysicalLensInfo(
             physicalCameraId = physicalCameraId,
@@ -193,8 +221,9 @@ class CameraCapabilityInspector(
             supportedJpegSizes = jpegSizes,
             supportsManualSensor = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities,
             supportsRaw = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in capabilities,
-            supportsUltraHighResolution =
-                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in capabilities,
+            supportsUltraHighResolution = ultraHighRes.isSupported,
+            proCapabilities = proCapabilities,
+            ultraHighResCapabilities = ultraHighRes,
         )
     }
 
@@ -214,6 +243,135 @@ class CameraCapabilityInspector(
         return jpegSizes
             .map(CameraSize::fromAndroidSize)
             .sortedByDescending(CameraSize::area)
+    }
+
+    private fun CameraCharacteristics.extractProCapabilities(
+        capabilities: Set<Int>,
+        aeFpsRanges: List<IntRange>,
+    ): ProCapabilities {
+        val supportsManualSensor =
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities
+        val supportsManualPostProcessing =
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING in capabilities
+
+        val isoRange = get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            ?.let { it.lower..it.upper }
+        val exposureTimeRangeNs = get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?.let { it.lower..it.upper }
+
+        val aeCompRange = get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            ?.let { it.lower..it.upper }
+            ?: (0..0)
+        val aeCompStepEv = get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+            ?.toFloat()
+            ?: 0f
+
+        val minFocusDistance = get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        val focusCalibration = when (get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)) {
+            CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED ->
+                FocusDistanceCalibration.CALIBRATED
+            CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE ->
+                FocusDistanceCalibration.APPROXIMATE
+            else -> FocusDistanceCalibration.UNCALIBRATED
+        }
+
+        val afModes = get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toSet().orEmpty()
+        val awbModes = get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.toSet().orEmpty()
+
+        val supportsManualFocus =
+            minFocusDistance > 0f && CameraMetadata.CONTROL_AF_MODE_OFF in afModes
+        val supportsManualWhiteBalance =
+            supportsManualPostProcessing && CameraMetadata.CONTROL_AWB_MODE_OFF in awbModes
+
+        val videoProfiles = extractVideoSizeProfiles(aeFpsRanges)
+
+        return ProCapabilities(
+            supportsManualSensor = supportsManualSensor,
+            supportsManualPostProcessing = supportsManualPostProcessing,
+            isoRange = isoRange,
+            exposureTimeRangeNs = exposureTimeRangeNs,
+            aeCompensationRange = aeCompRange,
+            aeCompensationStepEv = aeCompStepEv,
+            minFocusDistanceDiopters = minFocusDistance,
+            focusDistanceCalibration = focusCalibration,
+            supportsManualFocus = supportsManualFocus,
+            supportsManualWhiteBalance = supportsManualWhiteBalance,
+            supportedVideoProfiles = videoProfiles,
+        )
+    }
+
+    private fun CameraCharacteristics.extractVideoSizeProfiles(
+        aeFpsRanges: List<IntRange>,
+    ): List<VideoSizeProfile> {
+        val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+        return extractVideoSizeProfilesFromMap(map, aeFpsRanges)
+    }
+
+    private fun extractVideoSizeProfilesFromMap(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        aeFpsRanges: List<IntRange>,
+    ): List<VideoSizeProfile> {
+        val videoSizes = map.getOutputSizes(MediaRecorder::class.java) ?: return emptyList()
+        val sizesWithDuration = videoSizes.map { androidSize ->
+            val minDurationNs = runCatching {
+                map.getOutputMinFrameDuration(MediaRecorder::class.java, androidSize)
+            }.getOrDefault(0L)
+            CameraSize.fromAndroidSize(androidSize) to minDurationNs
+        }
+        return VideoCapabilityFilter.buildVideoSizeProfiles(
+            sizesWithMinDurationNs = sizesWithDuration,
+            aeFpsRanges = aeFpsRanges,
+        )
+    }
+
+    private fun CameraCharacteristics.extractUltraHighResCapabilities(
+        capabilities: Set<Int>,
+        aeFpsRanges: List<IntRange>,
+        requiresPhysicalPinning: Boolean,
+    ): UltraHighResCapabilities {
+        val hasCapability =
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in capabilities
+        if (!hasCapability) return UltraHighResCapabilities.UNSUPPORTED
+
+        val maxResMap =
+            get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                ?: return UltraHighResCapabilities.UNSUPPORTED
+
+        val maxResJpegSizes = maxResMap.getOutputSizes(ImageFormat.JPEG)
+            ?.map(CameraSize::fromAndroidSize)
+            ?.sortedByDescending(CameraSize::area)
+            .orEmpty()
+
+        val maxResPreviewSizes = (
+            maxResMap.getOutputSizes(SurfaceHolder::class.java)
+                ?: maxResMap.getOutputSizes(SurfaceTexture::class.java)
+            )
+            ?.map(CameraSize::fromAndroidSize)
+            ?.sortedByDescending(CameraSize::area)
+            .orEmpty()
+
+        val maxResVideoProfiles = extractVideoSizeProfilesFromMap(maxResMap, aeFpsRanges)
+
+        if (maxResJpegSizes.isEmpty() && maxResVideoProfiles.isEmpty()) {
+            return UltraHighResCapabilities.UNSUPPORTED
+        }
+
+        val maxResActiveArray =
+            get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION)
+                ?.let { CameraSize(it.width(), it.height()) }
+
+        val mandatoryMaxResCombos =
+            get(CameraCharacteristics.SCALER_MANDATORY_MAXIMUM_RESOLUTION_STREAM_COMBINATIONS)
+
+        return UltraHighResCapabilities(
+            isSupported = true,
+            maxResJpegSizes = maxResJpegSizes,
+            maxResPreviewSizes = maxResPreviewSizes,
+            maxResVideoProfiles = maxResVideoProfiles,
+            maxResActiveArraySize = maxResActiveArray,
+            hasMandatoryMaxResCombinations = !mandatoryMaxResCombos.isNullOrEmpty(),
+            requiresPhysicalPinning = requiresPhysicalPinning,
+        )
     }
 
     private fun CameraCharacteristics.toLensFacing(): LensFacing =

@@ -14,6 +14,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.os.SystemClock
 import android.view.Surface
 import com.mog30.prismcamera.core.camera.capability.CameraCapabilityInspector
 import com.mog30.prismcamera.core.camera.capability.CameraInventory
@@ -21,32 +22,55 @@ import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.SizeSelector
+import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
+import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
+import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
+import com.mog30.prismcamera.core.camera.request.ColorTemperatureConverter
 import com.mog30.prismcamera.core.camera.request.FlashMode
+import com.mog30.prismcamera.core.camera.request.LiveCameraTelemetry
 import com.mog30.prismcamera.core.camera.request.MeteringRegionCalculator
 import com.mog30.prismcamera.core.camera.request.PreviewRequestConfig
 import com.mog30.prismcamera.core.camera.request.PreviewRequestFactory
+import com.mog30.prismcamera.core.camera.request.ProCameraSettings
+import com.mog30.prismcamera.core.camera.request.ProRequestResolver
+import com.mog30.prismcamera.core.camera.request.ResolvedCaptureParams
+import com.mog30.prismcamera.core.camera.request.WbChannelGains
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 
 fun interface CaptureResultObserver {
     fun onCaptureCompleted(request: CaptureRequest, result: TotalCaptureResult)
 }
 
 /**
- * Provides auxiliary surfaces (such as JPEG/RAW ImageReader surfaces) right before a
- * [CameraCaptureSession] is configured for [logicalCamera] and [activeLens].
+ * Output surface plus the sensor pixel mode ([SensorPixelMode.DEFAULT] or
+ * [SensorPixelMode.MAXIMUM_RESOLUTION]) required on its [OutputConfiguration].
+ */
+data class AuxiliarySurfaceSpec(
+    val surface: Surface,
+    val sensorPixelMode: SensorPixelMode = SensorPixelMode.DEFAULT,
+)
+
+/**
+ * Provides auxiliary surfaces (such as JPEG ImageReader or MediaRecorder surfaces) right before a
+ * [CameraCaptureSession] is configured for the active camera, mode, and Pro settings.
  */
 fun interface SessionSurfaceProvider {
     fun prepareAuxiliarySurfaces(
         logicalCamera: LogicalCameraInfo,
         activeLens: PhysicalLensInfo,
         targetAspectRatio: Float,
-    ): List<Surface>
+        sessionMode: CaptureSessionMode,
+        proSettings: ProCameraSettings,
+    ): List<AuxiliarySurfaceSpec>
 }
 
 data class ActiveSessionSnapshot(
@@ -59,11 +83,15 @@ data class ActiveSessionSnapshot(
     val zoomRatio: Float,
     val flashMode: FlashMode,
     val activeMeteringRect: MeteringRectangle?,
+    val sessionMode: CaptureSessionMode,
+    val proSettings: ProCameraSettings,
+    val resolvedPro: ResolvedCaptureParams,
 )
 
 /**
- * Isolated Camera2 controller owning the CameraDevice, CameraCaptureSession, and repeating preview
- * pipeline on a dedicated background [CameraExecutorThread].
+ * Isolated Camera2 controller owning the CameraDevice, CameraCaptureSession, repeating preview /
+ * record pipeline, Pro manual parameters, and live hardware telemetry on a dedicated
+ * [CameraExecutorThread].
  */
 class PrismCameraController(
     private val cameraManager: CameraManager,
@@ -80,6 +108,15 @@ class PrismCameraController(
     private val _flashMode = MutableStateFlow(FlashMode.OFF)
     val flashMode: StateFlow<FlashMode> = _flashMode.asStateFlow()
 
+    private val _sessionMode = MutableStateFlow(CaptureSessionMode.AUTO_PHOTO)
+    val sessionMode: StateFlow<CaptureSessionMode> = _sessionMode.asStateFlow()
+
+    private val _proSettings = MutableStateFlow(ProCameraSettings.AUTO)
+    val proSettings: StateFlow<ProCameraSettings> = _proSettings.asStateFlow()
+
+    private val _liveTelemetry = MutableStateFlow(LiveCameraTelemetry())
+    val liveTelemetry: StateFlow<LiveCameraTelemetry> = _liveTelemetry.asStateFlow()
+
     private val captureResultObservers = CopyOnWriteArraySet<CaptureResultObserver>()
     private val sessionGeneration = AtomicLong(0L)
 
@@ -93,6 +130,10 @@ class PrismCameraController(
     private var activePreviewSize: CameraSize? = null
     private var currentZoomRatio: Float = 1f
     private var currentFlashMode: FlashMode = FlashMode.OFF
+    private var currentSessionMode: CaptureSessionMode = CaptureSessionMode.AUTO_PHOTO
+    private var currentProSettings: ProCameraSettings = ProCameraSettings.AUTO
+    private var latestTelemetry: LiveCameraTelemetry = LiveCameraTelemetry()
+    private var lastTelemetryEmitUptimeMs: Long = 0L
     private var pinnedPhysicalCameraId: String? = null
     private var activeMeteringRect: MeteringRectangle? = null
     private var useSingleShotAf: Boolean = false
@@ -100,7 +141,10 @@ class PrismCameraController(
 
     private var previewSurface: Surface? = null
     private var extraOutputSurfaces: List<Surface> = emptyList()
-    private var sessionSurfaceProvider: SessionSurfaceProvider? = null
+    private var recordingTargetSurfaces: List<AuxiliarySurfaceSpec> = emptyList()
+    private var isVideoRecordingActive: Boolean = false
+    private val pendingSessionConfigCallbacks = mutableListOf<(Boolean) -> Unit>()
+    private val sessionSurfaceProviders = LinkedHashSet<SessionSurfaceProvider>()
     private var targetAspectRatio: Float = 4f / 3f
 
     /**
@@ -173,13 +217,24 @@ class PrismCameraController(
     }
 
     /**
-     * Registers a provider that creates auxiliary surfaces (e.g., JPEG ImageReader) sized for the
-     * active lens whenever a capture session is configured.
+     * Adds an auxiliary surface provider (e.g., JPEG ImageReader or MediaRecorder).
      */
-    fun setSessionSurfaceProvider(provider: SessionSurfaceProvider?) {
+    fun addSessionSurfaceProvider(provider: SessionSurfaceProvider) {
         cameraThread.executor.execute {
-            sessionSurfaceProvider = provider
-            if (isOpenRequested && cameraDevice != null && previewSurface?.isValid == true) {
+            val added = sessionSurfaceProviders.add(provider)
+            if (added && isOpenRequested && cameraDevice != null && previewSurface?.isValid == true) {
+                configureCaptureSessionLocked(sessionGeneration.get())
+            }
+        }
+    }
+
+    /**
+     * Removes a previously registered [SessionSurfaceProvider].
+     */
+    fun removeSessionSurfaceProvider(provider: SessionSurfaceProvider) {
+        cameraThread.executor.execute {
+            val removed = sessionSurfaceProviders.remove(provider)
+            if (removed && isOpenRequested && cameraDevice != null && previewSurface?.isValid == true) {
                 configureCaptureSessionLocked(sessionGeneration.get())
             }
         }
@@ -191,6 +246,228 @@ class PrismCameraController(
     fun setExtraOutputSurfaces(surfaces: List<Surface>) {
         cameraThread.executor.execute {
             extraOutputSurfaces = surfaces.filter(Surface::isValid)
+            if (isOpenRequested && cameraDevice != null && previewSurface?.isValid == true) {
+                configureCaptureSessionLocked(sessionGeneration.get())
+            }
+        }
+    }
+
+    /**
+     * Switches between [CaptureSessionMode.AUTO_PHOTO], [CaptureSessionMode.PRO_PHOTO], and
+     * [CaptureSessionMode.PRO_VIDEO]. Reconfigures the session only when required by surface
+     * topology changes (Photo <-> Video or custom photo resolution).
+     */
+    fun setSessionMode(mode: CaptureSessionMode) {
+        cameraThread.executor.execute {
+            if (currentSessionMode == mode) return@execute
+            val previousMode = currentSessionMode
+            currentSessionMode = mode
+            _sessionMode.value = mode
+
+            if (mode != CaptureSessionMode.PRO_VIDEO) {
+                isVideoRecordingActive = false
+                recordingTargetSurfaces = emptyList()
+            }
+
+            val logical = activeLogicalCamera
+            val lens = activeLens
+            if (logical != null && lens != null) {
+                val effectiveHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens)
+                val coerced = currentProSettings.coercedTo(
+                    capabilities = logical.proCapabilities,
+                    availablePhotoSizes = logical.supportedJpegSizes,
+                    ultraHighRes = effectiveHighRes,
+                    isVideoMode = mode == CaptureSessionMode.PRO_VIDEO,
+                )
+                currentProSettings = coerced
+                _proSettings.value = coerced
+            }
+
+            val generation = sessionGeneration.get()
+            if (!isOpenRequested || cameraDevice == null || previewSurface?.isValid != true) {
+                return@execute
+            }
+
+            val videoTopologyChanged =
+                (previousMode == CaptureSessionMode.PRO_VIDEO) != (mode == CaptureSessionMode.PRO_VIDEO)
+            val customPhotoResolutionActive = currentProSettings.photoResolution != null ||
+                currentProSettings.isHighResEnabled
+
+            if (videoTopologyChanged || customPhotoResolutionActive || captureSession == null) {
+                configureCaptureSessionLocked(generation)
+            } else {
+                updateRepeatingPreviewRequestLocked(generation)
+            }
+        }
+    }
+
+    /**
+     * Toggles Ultra High-Res (50MP+ photo / max-res video) mode cleanly, clearing stale resolution
+     * picks so the active mode defaults to the best matching max-res or standard stream size.
+     */
+    fun setHighResEnabled(enabled: Boolean) {
+        updateProSettings { current ->
+            if (current.isHighResEnabled == enabled) {
+                current
+            } else {
+                current.copy(
+                    isHighResEnabled = enabled,
+                    photoResolution = null,
+                    videoResolution = null,
+                )
+            }
+        }
+    }
+
+    /**
+     * Updates [ProCameraSettings] in real time. Manual exposure/focus/WB/EV/FPS changes apply
+     * immediately via `setSingleRepeatingRequest` without tearing down the session; resolution
+     * or High-Res pixel mode changes cleanly reconfigure the session.
+     */
+    fun updateProSettings(transform: (ProCameraSettings) -> ProCameraSettings) {
+        cameraThread.executor.execute {
+            val previous = currentProSettings
+            val updatedRaw = transform(previous)
+            val logical = activeLogicalCamera
+            val lens = activeLens
+            val effectiveHighRes = if (logical != null && lens != null) {
+                UltraHighResFilter.effectiveCapabilities(logical, lens)
+            } else {
+                UltraHighResCapabilities.UNSUPPORTED
+            }
+            val updated = if (logical != null) {
+                updatedRaw.coercedTo(
+                    capabilities = logical.proCapabilities,
+                    availablePhotoSizes = logical.supportedJpegSizes,
+                    ultraHighRes = effectiveHighRes,
+                    isVideoMode = currentSessionMode == CaptureSessionMode.PRO_VIDEO,
+                )
+            } else {
+                updatedRaw
+            }
+            if (updated == previous) return@execute
+
+            currentProSettings = updated
+            _proSettings.value = updated
+
+            if (updated.isManualFocus) {
+                clearTapToFocusStateLocked()
+            }
+
+            if (previous.isHighResEnabled != updated.isHighResEnabled && logical != null && lens != null) {
+                pinnedPhysicalCameraId = if (
+                    updated.isHighResEnabled &&
+                    effectiveHighRes.requiresPhysicalPinning &&
+                    lens.physicalCameraId != logical.cameraId
+                ) {
+                    lens.physicalCameraId
+                } else {
+                    null
+                }
+            }
+
+            val generation = sessionGeneration.get()
+            if (!isOpenRequested || cameraDevice == null || previewSurface?.isValid != true) {
+                return@execute
+            }
+
+            val highResChanged = previous.isHighResEnabled != updated.isHighResEnabled
+            val needsReconfigure = highResChanged || when (currentSessionMode) {
+                CaptureSessionMode.PRO_PHOTO -> previous.photoResolution != updated.photoResolution
+                CaptureSessionMode.PRO_VIDEO -> previous.videoResolution != updated.videoResolution
+                CaptureSessionMode.AUTO_PHOTO -> false
+            }
+
+            if (needsReconfigure) {
+                configureCaptureSessionLocked(generation)
+            } else if (captureSession != null) {
+                updateRepeatingPreviewRequestLocked(generation)
+            }
+        }
+    }
+
+    /**
+     * Resets all manual Pro overrides back to Auto.
+     */
+    fun resetProSettings() {
+        updateProSettings { ProCameraSettings.AUTO }
+    }
+
+    /**
+     * Activates or deactivates video recording targets and suspends until the updated
+     * [CameraCaptureSession] has been configured (or failed), guaranteeing deterministic
+     * handoff with [android.media.MediaRecorder.start] / [android.media.MediaRecorder.stop].
+     */
+    suspend fun configureRecordingTargets(
+        surfaces: List<AuxiliarySurfaceSpec>,
+        isRecording: Boolean,
+        reconfigureSession: Boolean = true,
+    ): Boolean = suspendCancellableCoroutine { continuation ->
+        cameraThread.executor.execute {
+            recordingTargetSurfaces = if (isRecording) {
+                surfaces.filter { it.surface.isValid }
+            } else {
+                emptyList()
+            }
+            isVideoRecordingActive = isRecording && recordingTargetSurfaces.isNotEmpty()
+
+            val generation = sessionGeneration.get()
+            if (!isOpenRequested || cameraDevice == null || previewSurface?.isValid != true) {
+                if (continuation.isActive) continuation.resume(!isRecording)
+                return@execute
+            }
+
+            if (reconfigureSession) {
+                pendingSessionConfigCallbacks += { success ->
+                    if (continuation.isActive) continuation.resume(success)
+                }
+                configureCaptureSessionLocked(generation)
+            } else {
+                val ok = if (captureSession != null) {
+                    updateRepeatingPreviewRequestLocked(generation)
+                    true
+                } else {
+                    false
+                }
+                if (continuation.isActive) continuation.resume(ok)
+            }
+        }
+    }
+
+    /**
+     * Activates or deactivates active video recording targets (fire-and-forget variant).
+     */
+    fun setRecordingTargets(
+        surfaces: List<AuxiliarySurfaceSpec>,
+        isRecording: Boolean,
+        reconfigureSession: Boolean = false,
+    ) {
+        cameraThread.executor.execute {
+            recordingTargetSurfaces = if (isRecording) {
+                surfaces.filter { it.surface.isValid }
+            } else {
+                emptyList()
+            }
+            isVideoRecordingActive = isRecording && recordingTargetSurfaces.isNotEmpty()
+
+            val generation = sessionGeneration.get()
+            if (!isOpenRequested || cameraDevice == null || previewSurface?.isValid != true) {
+                return@execute
+            }
+            if (reconfigureSession) {
+                configureCaptureSessionLocked(generation)
+            } else if (captureSession != null) {
+                updateRepeatingPreviewRequestLocked(generation)
+            }
+        }
+    }
+
+    /**
+     * Triggers an immediate session reconfiguration (e.g., when a video recorder prepares a new
+     * persistent or MediaRecorder input surface).
+     */
+    fun requestSessionReconfigure() {
+        cameraThread.executor.execute {
             if (isOpenRequested && cameraDevice != null && previewSurface?.isValid == true) {
                 configureCaptureSessionLocked(sessionGeneration.get())
             }
@@ -261,9 +538,27 @@ class PrismCameraController(
                     activeLogicalCamera?.cameraId == targetLogical.cameraId &&
                     captureSession != null
             val targetZoomInRange = targetLens.zoomFactor in targetLogical.zoomRatioRange
+            val targetEffectiveHighRes = UltraHighResFilter.effectiveCapabilities(targetLogical, targetLens)
+            val previousHighRes = currentProSettings.isHighResEnabled
+            val coercedForTarget = currentProSettings.coercedTo(
+                capabilities = targetLogical.proCapabilities,
+                availablePhotoSizes = targetLogical.supportedJpegSizes,
+                ultraHighRes = targetEffectiveHighRes,
+                isVideoMode = currentSessionMode == CaptureSessionMode.PRO_VIDEO,
+            )
+            val highResTopologyChanged = previousHighRes != coercedForTarget.isHighResEnabled ||
+                (coercedForTarget.isHighResEnabled && targetEffectiveHighRes.requiresPhysicalPinning)
 
-            if (sameLogicalDevice && !pinPhysicalStream && pinnedPhysicalCameraId == null && targetZoomInRange) {
+            if (
+                sameLogicalDevice &&
+                !pinPhysicalStream &&
+                pinnedPhysicalCameraId == null &&
+                targetZoomInRange &&
+                !highResTopologyChanged
+            ) {
                 activeLens = targetLens
+                currentProSettings = coercedForTarget
+                _proSettings.value = coercedForTarget
                 currentZoomRatio = targetLens.zoomFactor
                 updateRepeatingPreviewRequestLocked(sessionGeneration.get())
                 return@execute
@@ -331,7 +626,7 @@ class PrismCameraController(
 
     /**
      * Triggers one-shot Tap-to-Focus & Tap-to-Meter at normalized preview coordinates [normalizedX],
-     * [normalizedY] in [0f..1f], then automatically restores continuous autofocus after a timeout.
+     * [normalizedY] in [0f..1f], unless Manual Focus is actively locked.
      */
     fun triggerTapToFocus(normalizedX: Float, normalizedY: Float) {
         cameraThread.executor.execute {
@@ -341,9 +636,17 @@ class PrismCameraController(
             val surface = previewSurface?.takeIf(Surface::isValid) ?: return@execute
             val chars = activeCharacteristics ?: return@execute
             val logical = activeLogicalCamera ?: return@execute
+            val lens = activeLens ?: return@execute
 
-            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                ?: return@execute
+            val resolved = resolveCurrentProParamsLocked(logical, lens)
+            if (resolved.useManualFocus) return@execute
+
+            val activeArray = if (resolved.previewSensorPixelMode == SensorPixelMode.MAXIMUM_RESOLUTION) {
+                chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION)
+                    ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            } else {
+                chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            } ?: return@execute
             val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
             val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
             if (maxAfRegions == 0 && maxAeRegions == 0) return@execute
@@ -366,20 +669,20 @@ class PrismCameraController(
             activeMeteringRect = meteringRect
             useSingleShotAf = true
 
-            // First update repeating request with AF/AE regions in single-shot AF mode.
             updateRepeatingPreviewRequestLocked(generation)
 
-            // Then fire one-shot AF trigger to lock focus on the tapped region.
             runCatching {
+                val targets = buildRepeatingTargetsLocked(surface)
                 val triggerBuilder = previewRequestFactory.createPreviewRequestBuilder(
                     cameraDevice = device,
                     characteristics = chars,
-                    targets = listOf(surface),
+                    targets = targets,
                     config = PreviewRequestConfig(
                         zoomRatio = currentZoomRatio,
                         flashMode = currentFlashMode,
                         meteringRectangle = meteringRect,
                         useSingleShotAf = true,
+                        resolvedPro = resolved,
                     ),
                 )
                 triggerBuilder.set(
@@ -393,7 +696,6 @@ class PrismCameraController(
                 )
             }
 
-            // Return to continuous picture AF after 4 seconds so focus never stays permanently locked.
             val resetRunnable = Runnable {
                 if (generation != sessionGeneration.get()) return@Runnable
                 restoreContinuousPreviewLocked(generation)
@@ -441,6 +743,9 @@ class PrismCameraController(
                     zoomRatio = currentZoomRatio,
                     flashMode = currentFlashMode,
                     activeMeteringRect = activeMeteringRect,
+                    sessionMode = currentSessionMode,
+                    proSettings = currentProSettings,
+                    resolvedPro = resolveCurrentProParamsLocked(logical, lens),
                 ),
             )
         }
@@ -461,6 +766,9 @@ class PrismCameraController(
         sessionGeneration.incrementAndGet()
         cameraThread.executor.execute {
             isOpenRequested = false
+            isVideoRecordingActive = false
+            recordingTargetSurfaces = emptyList()
+            completePendingSessionCallbacksLocked(success = false)
             clearTapToFocusStateLocked()
             closeSessionAndDeviceLocked()
             _sessionState.value = CameraSessionState.Closed
@@ -474,9 +782,12 @@ class PrismCameraController(
         sessionGeneration.incrementAndGet()
         cameraThread.executor.execute {
             isOpenRequested = false
+            isVideoRecordingActive = false
+            recordingTargetSurfaces = emptyList()
+            completePendingSessionCallbacksLocked(success = false)
             previewSurface = null
             extraOutputSurfaces = emptyList()
-            sessionSurfaceProvider = null
+            sessionSurfaceProviders.clear()
             clearTapToFocusStateLocked()
             closeSessionAndDeviceLocked()
             _sessionState.value = CameraSessionState.Closed
@@ -493,9 +804,21 @@ class PrismCameraController(
         val generation = sessionGeneration.incrementAndGet()
         isOpenRequested = true
 
+        val effectiveHighRes = UltraHighResFilter.effectiveCapabilities(logicalCamera, targetLens)
+        val coercedPro = currentProSettings.coercedTo(
+            capabilities = logicalCamera.proCapabilities,
+            availablePhotoSizes = logicalCamera.supportedJpegSizes,
+            ultraHighRes = effectiveHighRes,
+            isVideoMode = currentSessionMode == CaptureSessionMode.PRO_VIDEO,
+        )
+        currentProSettings = coercedPro
+        _proSettings.value = coercedPro
+
         val needsReopenDevice = cameraDevice == null || activeLogicalCamera?.cameraId != logicalCamera.cameraId
+        val shouldPinPhysical =
+            pinPhysicalStream || (coercedPro.isHighResEnabled && effectiveHighRes.requiresPhysicalPinning)
         val nextPinnedPhysicalId = if (
-            pinPhysicalStream &&
+            shouldPinPhysical &&
             logicalCamera.isLogicalMultiCamera &&
             targetLens.physicalCameraId != logicalCamera.cameraId
         ) {
@@ -507,6 +830,7 @@ class PrismCameraController(
         activeLogicalCamera = logicalCamera
         activeLens = targetLens
         pinnedPhysicalCameraId = nextPinnedPhysicalId
+
         currentZoomRatio = if (nextPinnedPhysicalId != null) {
             1f
         } else {
@@ -605,61 +929,176 @@ class PrismCameraController(
 
         closeSessionLocked()
 
-        val providedSurfaces = sessionSurfaceProvider
-            ?.prepareAuxiliarySurfaces(logical, lens, targetAspectRatio)
-            .orEmpty()
+        val effectiveHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens)
+        val resolvedPro = resolveCurrentProParamsLocked(logical, lens)
+
+        val providedSpecs = sessionSurfaceProviders
+            .flatMap { provider ->
+                provider.prepareAuxiliarySurfaces(
+                    logicalCamera = logical,
+                    activeLens = lens,
+                    targetAspectRatio = targetAspectRatio,
+                    sessionMode = currentSessionMode,
+                    proSettings = currentProSettings,
+                )
+            }
+            .filter { it.surface.isValid }
+        val extraSpecs = extraOutputSurfaces
             .filter(Surface::isValid)
-        val validExtraSurfaces = extraOutputSurfaces.filter(Surface::isValid)
-        val allSurfaces = (listOf(surface) + providedSurfaces + validExtraSurfaces).distinct()
+            .map { AuxiliarySurfaceSpec(it, SensorPixelMode.DEFAULT) }
+        val recordingSpecs = recordingTargetSurfaces.filter { it.surface.isValid }
+
+        val auxSpecs = (providedSpecs + extraSpecs + recordingSpecs)
+            .filter { it.surface !== surface }
+            .distinctBy { it.surface }
         val pinnedPhysical = pinnedPhysicalCameraId
 
-        val outputConfigs = allSurfaces.map { targetSurface ->
-            OutputConfiguration(targetSurface).apply {
-                if (pinnedPhysical != null) {
-                    setPhysicalCameraId(pinnedPhysical)
+        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (generation != sessionGeneration.get() || !isOpenRequested || cameraDevice !== device) {
+                    runCatching { session.close() }
+                    completePendingSessionCallbacksLocked(success = false)
+                    return
+                }
+                captureSession = session
+                updateRepeatingPreviewRequestLocked(generation)
+                completePendingSessionCallbacksLocked(success = true)
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                runCatching { session.close() }
+                if (generation != sessionGeneration.get()) return
+                captureSession = null
+                completePendingSessionCallbacksLocked(success = false)
+                _sessionState.value = CameraSessionState.Error(
+                    reason = CameraErrorReason.SESSION_CONFIG_FAILED,
+                    message = "Failed to configure CameraCaptureSession for camera ${device.id}",
+                )
+            }
+        }
+
+        val usesAnyMaxResSurface =
+            resolvedPro.previewSensorPixelMode == SensorPixelMode.MAXIMUM_RESOLUTION ||
+                auxSpecs.any { it.sensorPixelMode == SensorPixelMode.MAXIMUM_RESOLUTION }
+
+        var sessionConfig = buildSessionConfigurationLocked(
+            previewSurface = surface,
+            auxSpecs = auxSpecs,
+            effectiveHighRes = effectiveHighRes,
+            previewPixelMode = resolvedPro.previewSensorPixelMode,
+            addMaxResToPreviewFallback = false,
+            pinnedPhysical = pinnedPhysical,
+            callback = sessionCallback,
+        )
+
+        // Pre-flight HAL compatibility check for Ultra High-Res stream combinations.
+        if (usesAnyMaxResSurface) {
+            val primarySupported = runCatching {
+                device.isSessionConfigurationSupported(sessionConfig)
+            }.getOrDefault(true)
+
+            if (!primarySupported) {
+                val fallbackConfig = buildSessionConfigurationLocked(
+                    previewSurface = surface,
+                    auxSpecs = auxSpecs,
+                    effectiveHighRes = effectiveHighRes,
+                    previewPixelMode = resolvedPro.previewSensorPixelMode,
+                    addMaxResToPreviewFallback = true,
+                    pinnedPhysical = pinnedPhysical,
+                    callback = sessionCallback,
+                )
+                val fallbackSupported = runCatching {
+                    device.isSessionConfigurationSupported(fallbackConfig)
+                }.getOrDefault(false)
+
+                if (fallbackSupported) {
+                    sessionConfig = fallbackConfig
+                } else {
+                    // HAL rejected max-res stream combination -> fall back cleanly to DEFAULT mode.
+                    currentProSettings = currentProSettings.copy(
+                        isHighResEnabled = false,
+                        photoResolution = null,
+                        videoResolution = null,
+                    )
+                    _proSettings.value = currentProSettings
+                    pinnedPhysicalCameraId = null
+                    configureCaptureSessionLocked(generation)
+                    return
                 }
             }
         }
 
-        val sessionConfig = SessionConfiguration(
-            SessionConfiguration.SESSION_REGULAR,
-            outputConfigs,
-            cameraThread.executor,
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    if (generation != sessionGeneration.get() || !isOpenRequested || cameraDevice !== device) {
-                        runCatching { session.close() }
-                        return
-                    }
-                    captureSession = session
-                    updateRepeatingPreviewRequestLocked(generation)
-                }
-
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    runCatching { session.close() }
-                    if (generation != sessionGeneration.get()) return
-                    captureSession = null
-                    _sessionState.value = CameraSessionState.Error(
-                        reason = CameraErrorReason.SESSION_CONFIG_FAILED,
-                        message = "Failed to configure CameraCaptureSession for camera ${device.id}",
-                    )
-                }
-            },
-        )
-
         try {
             device.createCaptureSession(sessionConfig)
         } catch (accessException: CameraAccessException) {
+            completePendingSessionCallbacksLocked(success = false)
             _sessionState.value = CameraSessionState.Error(
                 reason = accessException.toErrorReason(),
                 message = accessException.message ?: "Failed to create capture session",
             )
         } catch (illegalState: IllegalStateException) {
+            completePendingSessionCallbacksLocked(success = false)
             _sessionState.value = CameraSessionState.Error(
                 reason = CameraErrorReason.SESSION_CONFIG_FAILED,
                 message = illegalState.message ?: "Camera device closed during session setup",
             )
         }
+    }
+
+    private fun buildSessionConfigurationLocked(
+        previewSurface: Surface,
+        auxSpecs: List<AuxiliarySurfaceSpec>,
+        effectiveHighRes: UltraHighResCapabilities,
+        previewPixelMode: SensorPixelMode,
+        addMaxResToPreviewFallback: Boolean,
+        pinnedPhysical: String?,
+        callback: CameraCaptureSession.StateCallback,
+    ): SessionConfiguration {
+        val previewConfig = OutputConfiguration(previewSurface).apply {
+            if (pinnedPhysical != null) {
+                setPhysicalCameraId(pinnedPhysical)
+            }
+            if (effectiveHighRes.isSupported) {
+                if (previewPixelMode == SensorPixelMode.MAXIMUM_RESOLUTION) {
+                    addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                } else {
+                    addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT)
+                    if (addMaxResToPreviewFallback) {
+                        addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION)
+                    }
+                }
+            }
+        }
+
+        val auxConfigs = auxSpecs.map { spec ->
+            OutputConfiguration(spec.surface).apply {
+                if (pinnedPhysical != null) {
+                    setPhysicalCameraId(pinnedPhysical)
+                }
+                if (effectiveHighRes.isSupported) {
+                    val modeInt = when (spec.sensorPixelMode) {
+                        SensorPixelMode.DEFAULT -> CameraMetadata.SENSOR_PIXEL_MODE_DEFAULT
+                        SensorPixelMode.MAXIMUM_RESOLUTION ->
+                            CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION
+                    }
+                    addSensorPixelModeUsed(modeInt)
+                }
+            }
+        }
+
+        return SessionConfiguration(
+            SessionConfiguration.SESSION_REGULAR,
+            listOf(previewConfig) + auxConfigs,
+            cameraThread.executor,
+            callback,
+        )
+    }
+
+    private fun completePendingSessionCallbacksLocked(success: Boolean) {
+        if (pendingSessionConfigCallbacks.isEmpty()) return
+        val callbacks = pendingSessionConfigCallbacks.toList()
+        pendingSessionConfigCallbacks.clear()
+        callbacks.forEach { it(success) }
     }
 
     private fun updateRepeatingPreviewRequestLocked(generation: Long) {
@@ -672,19 +1111,32 @@ class PrismCameraController(
         val lens = activeLens ?: return
 
         val previewSize = activePreviewSize ?: lens.supportedPreviewSizes.first()
+        val resolvedPro = resolveCurrentProParamsLocked(logical, lens)
+        val targets = buildRepeatingTargetsLocked(surface)
+        val requestConfig = PreviewRequestConfig(
+            zoomRatio = currentZoomRatio,
+            flashMode = currentFlashMode,
+            meteringRectangle = activeMeteringRect,
+            useSingleShotAf = useSingleShotAf,
+            resolvedPro = resolvedPro,
+        )
 
         try {
-            val requestBuilder = previewRequestFactory.createPreviewRequestBuilder(
-                cameraDevice = device,
-                characteristics = chars,
-                targets = listOf(surface),
-                config = PreviewRequestConfig(
-                    zoomRatio = currentZoomRatio,
-                    flashMode = currentFlashMode,
-                    meteringRectangle = activeMeteringRect,
-                    useSingleShotAf = useSingleShotAf,
-                ),
-            )
+            val requestBuilder = if (isVideoRecordingActive && recordingTargetSurfaces.isNotEmpty()) {
+                previewRequestFactory.createRecordRequestBuilder(
+                    cameraDevice = device,
+                    characteristics = chars,
+                    targets = targets,
+                    config = requestConfig,
+                )
+            } else {
+                previewRequestFactory.createPreviewRequestBuilder(
+                    cameraDevice = device,
+                    characteristics = chars,
+                    targets = targets,
+                    config = requestConfig,
+                )
+            }
             session.setSingleRepeatingRequest(
                 requestBuilder.build(),
                 cameraThread.executor,
@@ -716,34 +1168,58 @@ class PrismCameraController(
         }
     }
 
+    private fun buildRepeatingTargetsLocked(preview: Surface): List<Surface> =
+        if (isVideoRecordingActive && recordingTargetSurfaces.isNotEmpty()) {
+            (listOf(preview) + recordingTargetSurfaces.map { it.surface }.filter(Surface::isValid)).distinct()
+        } else {
+            listOf(preview)
+        }
+
+    private fun resolveCurrentProParamsLocked(
+        logical: LogicalCameraInfo,
+        lens: PhysicalLensInfo,
+    ): ResolvedCaptureParams = ProRequestResolver.resolve(
+        mode = currentSessionMode,
+        settings = currentProSettings,
+        capabilities = logical.proCapabilities,
+        telemetry = latestTelemetry,
+        ultraHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens),
+    )
+
     private fun restoreContinuousPreviewLocked(generation: Long) {
         if (generation != sessionGeneration.get() || !isOpenRequested) return
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface?.takeIf(Surface::isValid) ?: return
         val chars = activeCharacteristics ?: return
+        val logical = activeLogicalCamera ?: return
+        val lens = activeLens ?: return
 
         clearTapToFocusStateLocked()
+        val resolvedPro = resolveCurrentProParamsLocked(logical, lens)
 
-        runCatching {
-            val cancelBuilder = previewRequestFactory.createPreviewRequestBuilder(
-                cameraDevice = device,
-                characteristics = chars,
-                targets = listOf(surface),
-                config = PreviewRequestConfig(
-                    zoomRatio = currentZoomRatio,
-                    flashMode = currentFlashMode,
-                ),
-            )
-            cancelBuilder.set(
-                CaptureRequest.CONTROL_AF_TRIGGER,
-                CameraMetadata.CONTROL_AF_TRIGGER_CANCEL,
-            )
-            session.captureSingleRequest(
-                cancelBuilder.build(),
-                cameraThread.executor,
-                createRepeatingCaptureCallback(generation),
-            )
+        if (!resolvedPro.useManualFocus) {
+            runCatching {
+                val cancelBuilder = previewRequestFactory.createPreviewRequestBuilder(
+                    cameraDevice = device,
+                    characteristics = chars,
+                    targets = buildRepeatingTargetsLocked(surface),
+                    config = PreviewRequestConfig(
+                        zoomRatio = currentZoomRatio,
+                        flashMode = currentFlashMode,
+                        resolvedPro = resolvedPro,
+                    ),
+                )
+                cancelBuilder.set(
+                    CaptureRequest.CONTROL_AF_TRIGGER,
+                    CameraMetadata.CONTROL_AF_TRIGGER_CANCEL,
+                )
+                session.captureSingleRequest(
+                    cancelBuilder.build(),
+                    cameraThread.executor,
+                    createRepeatingCaptureCallback(generation),
+                )
+            }
         }
         updateRepeatingPreviewRequestLocked(generation)
     }
@@ -780,11 +1256,36 @@ class PrismCameraController(
                     _sessionState.value = current.copy(activePhysicalCameraId = reportedPhysicalId)
                 }
 
+                updateTelemetryIfDueLocked(result)
+
                 for (observer in captureResultObservers) {
                     observer.onCaptureCompleted(request, result)
                 }
             }
         }
+
+    private fun updateTelemetryIfDueLocked(result: TotalCaptureResult) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastTelemetryEmitUptimeMs < TELEMETRY_UPDATE_INTERVAL_MS) return
+        lastTelemetryEmitUptimeMs = nowMs
+
+        val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+            ?.let(WbChannelGains::fromRggbChannelVector)
+        val estimatedKelvin = gains?.let(ColorTemperatureConverter::estimateKelvinFromGains)
+
+        val next = LiveCameraTelemetry(
+            iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
+            exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+            focusDistanceDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
+            estimatedWhiteBalanceKelvin = estimatedKelvin,
+            aperture = result.get(CaptureResult.LENS_APERTURE) ?: activeLens?.aperture,
+            frameDurationNs = result.get(CaptureResult.SENSOR_FRAME_DURATION),
+        )
+        latestTelemetry = next
+        if (_liveTelemetry.value != next) {
+            _liveTelemetry.value = next
+        }
+    }
 
     private fun closeSessionLocked() {
         val session = captureSession ?: return
@@ -820,5 +1321,6 @@ class PrismCameraController(
 
     companion object {
         private const val TAP_TO_FOCUS_RESET_DELAY_MS = 4_000L
+        private const val TELEMETRY_UPDATE_INTERVAL_MS = 100L
     }
 }

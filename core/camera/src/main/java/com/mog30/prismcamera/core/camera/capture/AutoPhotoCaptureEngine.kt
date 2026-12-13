@@ -14,11 +14,15 @@ import android.view.Surface
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.SizeSelector
+import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
+import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.PreviewRequestConfig
 import com.mog30.prismcamera.core.camera.request.PreviewRequestFactory
 import com.mog30.prismcamera.core.camera.request.StillCaptureRequestConfig
 import com.mog30.prismcamera.core.camera.session.ActiveSessionSnapshot
+import com.mog30.prismcamera.core.camera.session.AuxiliarySurfaceSpec
 import com.mog30.prismcamera.core.camera.session.CameraExecutorThread
 import com.mog30.prismcamera.core.camera.session.CaptureResultObserver
 import com.mog30.prismcamera.core.camera.session.PrismCameraController
@@ -64,24 +68,62 @@ class AutoPhotoCaptureEngine(
     private var jpegImageReader: ImageReader? = null
     private var jpegReaderSize: CameraSize? = null
 
-    private val surfaceProvider = SessionSurfaceProvider { logical, lens, aspectRatio ->
-        val surface = ensureImageReaderSurfaceLocked(logical, lens, aspectRatio)
-        if (surface != null) listOf(surface) else emptyList()
+    private val surfaceProvider = SessionSurfaceProvider { logical, lens, aspectRatio, sessionMode, proSettings ->
+        if (sessionMode == CaptureSessionMode.PRO_VIDEO) {
+            closeImageReaderLocked()
+            return@SessionSurfaceProvider emptyList()
+        }
+        val effectiveHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens)
+        val useHighRes = proSettings.isHighResEnabled && effectiveHighRes.supportsHighResPhoto
+        val targetSize = if (useHighRes) {
+            UltraHighResFilter.chooseHighResJpegSize(
+                capabilities = effectiveHighRes,
+                preferredSize = proSettings.photoResolution,
+                targetAspectRatio = aspectRatio,
+            )
+        } else {
+            val candidates = logical.supportedJpegSizes.ifEmpty { lens.supportedJpegSizes }
+            if (candidates.isEmpty()) {
+                null
+            } else {
+                val preferred = if (sessionMode == CaptureSessionMode.PRO_PHOTO) {
+                    proSettings.photoResolution
+                } else {
+                    null
+                }
+                preferred?.takeIf { it in candidates }
+                    ?: SizeSelector.chooseOptimalJpegSize(
+                        available = candidates,
+                        targetAspectRatio = aspectRatio,
+                    )
+            }
+        }
+        val surface = targetSize?.let { ensureImageReaderSurfaceLocked(it) }
+        if (surface != null) {
+            val pixelMode = if (useHighRes) {
+                SensorPixelMode.MAXIMUM_RESOLUTION
+            } else {
+                SensorPixelMode.DEFAULT
+            }
+            listOf(AuxiliarySurfaceSpec(surface = surface, sensorPixelMode = pixelMode))
+        } else {
+            emptyList()
+        }
     }
 
     /**
-     * Attaches this capture engine to [PrismCameraController] so every configured capture session
+     * Attaches this capture engine to [PrismCameraController] so every photo capture session
      * automatically includes a properly sized JPEG [ImageReader] surface.
      */
     fun attach() {
-        cameraController.setSessionSurfaceProvider(surfaceProvider)
+        cameraController.addSessionSurfaceProvider(surfaceProvider)
     }
 
     /**
      * Detaches the capture engine and closes the underlying [ImageReader].
      */
     fun detach() {
-        cameraController.setSessionSurfaceProvider(null)
+        cameraController.removeSessionSurfaceProvider(surfaceProvider)
         closeImageReader()
     }
 
@@ -132,8 +174,19 @@ class AutoPhotoCaptureEngine(
                 payloadDeferred = deferred,
             )
 
-            // 4. Await JPEG payload from ImageReader.OnImageAvailableListener.
-            val payload = withTimeout(IMAGE_AVAILABLE_TIMEOUT_MS) {
+            // 4. Await JPEG payload from ImageReader.OnImageAvailableListener (account for long Pro
+            //    shutter and full-sensor Ultra High-Res Bayer remosaicing).
+            val manualExposureMs = (snapshot.resolvedPro.manualExposureTimeNs ?: 0L) / 1_000_000L
+            val highResBonusMs = if (snapshot.resolvedPro.usesHighResCapture) {
+                HIGH_RES_REMOSAIC_EXTRA_TIMEOUT_MS
+            } else {
+                0L
+            }
+            val imageWaitTimeoutMs = maxOf(
+                IMAGE_AVAILABLE_TIMEOUT_MS + highResBonusMs,
+                manualExposureMs + IMAGE_AVAILABLE_TIMEOUT_MS + highResBonusMs,
+            )
+            val payload = withTimeout(imageWaitTimeoutMs) {
                 deferred.await()
             }
 
@@ -163,18 +216,8 @@ class AutoPhotoCaptureEngine(
     }
 
     private fun ensureImageReaderSurfaceLocked(
-        logicalCamera: LogicalCameraInfo,
-        activeLens: PhysicalLensInfo,
-        targetAspectRatio: Float,
-    ): Surface? {
-        val candidates = logicalCamera.supportedJpegSizes.ifEmpty { activeLens.supportedJpegSizes }
-        if (candidates.isEmpty()) return null
-
-        val targetSize = SizeSelector.chooseOptimalJpegSize(
-            available = candidates,
-            targetAspectRatio = targetAspectRatio,
-        )
-
+        targetSize: CameraSize,
+    ): Surface {
         val existing = jpegImageReader
         if (existing != null && jpegReaderSize == targetSize && existing.surface.isValid) {
             return existing.surface
@@ -244,10 +287,12 @@ class AutoPhotoCaptureEngine(
         }
 
     private suspend fun awaitAfAePrecapture(snapshot: ActiveSessionSnapshot) {
-        val hasMovableFocus = snapshot.activeLens.minFocusDistanceDiopters > 0f
+        val hasMovableFocus =
+            snapshot.activeLens.minFocusDistanceDiopters > 0f && !snapshot.resolvedPro.useManualFocus
         val availableAeModes =
             snapshot.characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
-        val supportsAePrecapture = availableAeModes != null &&
+        val supportsAePrecapture = !snapshot.resolvedPro.useManualAe &&
+            availableAeModes != null &&
             availableAeModes.any { mode ->
                 mode == CameraMetadata.CONTROL_AE_MODE_ON ||
                     mode == CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH ||
@@ -293,6 +338,7 @@ class AutoPhotoCaptureEngine(
                             zoomRatio = snapshot.zoomRatio,
                             flashMode = snapshot.flashMode,
                             meteringRectangle = snapshot.activeMeteringRect,
+                            resolvedPro = snapshot.resolvedPro,
                         ),
                     )
                     if (hasMovableFocus) {
@@ -350,6 +396,7 @@ class AutoPhotoCaptureEngine(
                         flashMode = snapshot.flashMode,
                         jpegOrientationDegrees = jpegOrientation,
                         meteringRectangle = snapshot.activeMeteringRect,
+                        resolvedPro = snapshot.resolvedPro,
                     ),
                 )
                 snapshot.session.captureSingleRequest(
@@ -379,5 +426,6 @@ class AutoPhotoCaptureEngine(
         private const val MAX_CONCURRENT_IMAGES = 2
         private const val PRECAPTURE_CONVERGENCE_TIMEOUT_MS = 1_200L
         private const val IMAGE_AVAILABLE_TIMEOUT_MS = 5_000L
+        private const val HIGH_RES_REMOSAIC_EXTRA_TIMEOUT_MS = 5_000L
     }
 }

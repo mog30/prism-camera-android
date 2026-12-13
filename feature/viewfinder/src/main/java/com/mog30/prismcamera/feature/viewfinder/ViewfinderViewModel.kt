@@ -1,5 +1,6 @@
 package com.mog30.prismcamera.feature.viewfinder
 
+import android.net.Uri
 import android.view.Surface
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -7,11 +8,18 @@ import com.mog30.prismcamera.core.camera.capability.CameraInventory
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
+import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.capture.AutoPhotoCaptureEngine
+import com.mog30.prismcamera.core.camera.capture.ProVideoCaptureEngine
+import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
+import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.FlashMode
+import com.mog30.prismcamera.core.camera.request.ProCameraSettings
 import com.mog30.prismcamera.core.camera.session.CameraSessionState
 import com.mog30.prismcamera.core.camera.session.PrismCameraController
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -20,22 +28,24 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 private data class LocalViewfinderState(
     val hasCameraPermission: Boolean = false,
-    val selectedMode: CameraMode = CameraMode.PHOTO,
+    val hasAudioPermission: Boolean = false,
     val focusIndicator: FocusIndicatorState? = null,
     val statusMessage: String? = null,
 )
 
 /**
  * Presentation ViewModel for the viewfinder screen. Contains zero Camera2 API calls; delegates all
- * hardware discovery, session lifecycle, and JPEG capture strictly to `:core:camera`.
+ * hardware discovery, session lifecycle, photo capture, and video recording strictly to `:core:camera`.
  */
 class ViewfinderViewModel(
     private val cameraController: PrismCameraController,
     private val captureEngine: AutoPhotoCaptureEngine,
+    private val videoCaptureEngine: ProVideoCaptureEngine,
 ) : ViewModel() {
 
     private val localState = MutableStateFlow(LocalViewfinderState())
@@ -43,29 +53,46 @@ class ViewfinderViewModel(
     private var focusClearJob: Job? = null
     private var statusClearJob: Job? = null
 
-    private val cameraStreams = combine(
+    private val primaryCameraStreams = combine(
         cameraController.inventory,
         cameraController.sessionState,
+        cameraController.sessionMode,
         cameraController.flashMode,
-        captureEngine.isCapturing,
-        captureEngine.latestGalleryUri,
-    ) { inventory, sessionState, flashMode, isCapturing, latestPhotoUri ->
-        CameraStreamsSnapshot(
+        cameraController.proSettings,
+    ) { inventory, sessionState, sessionMode, flashMode, proSettings ->
+        PrimaryCameraStreams(
             inventory = inventory,
             sessionState = sessionState,
+            sessionMode = sessionMode,
             flashMode = flashMode,
+            proSettings = proSettings,
+        )
+    }
+
+    private val captureStreams = combine(
+        captureEngine.isCapturing,
+        captureEngine.latestGalleryUri,
+        videoCaptureEngine.recordingState,
+        videoCaptureEngine.latestVideoUri,
+        videoCaptureEngine.lastRecordedVideo,
+    ) { isCapturing, latestPhotoUri, recordingState, latestVideoUri, lastRecordedVideo ->
+        CaptureStreamsSnapshot(
             isCapturing = isCapturing,
             latestPhotoUri = latestPhotoUri,
+            recordingState = recordingState,
+            latestVideoUri = latestVideoUri,
+            lastRecordedVideoTimestamp = lastRecordedVideo?.timestampMillis ?: 0L,
         )
     }
 
     val uiState: StateFlow<ViewfinderUiState> = combine(
-        cameraStreams,
+        primaryCameraStreams,
+        captureStreams,
         localState,
-    ) { streams, local ->
-        val inventory = streams.inventory
-        val streaming = streams.sessionState as? CameraSessionState.Streaming
-        val opening = streams.sessionState as? CameraSessionState.Opening
+    ) { camera, capture, local ->
+        val inventory = camera.inventory
+        val streaming = camera.sessionState as? CameraSessionState.Streaming
+        val opening = camera.sessionState as? CameraSessionState.Opening
 
         val activeLogical = streaming?.logicalCamera
             ?: opening?.logicalCamera
@@ -79,16 +106,44 @@ class ViewfinderViewModel(
         val activeFacing = activeLogical?.facing ?: LensFacing.BACK
         val availableLenses = inventory?.lensesForFacing(activeFacing).orEmpty()
 
-        val resolvedPreviewSize = streaming?.previewSize
-            ?: activeLens?.let { cameraController.resolvePreviewSize(it) }
-            ?: CameraSize(1920, 1440)
+        val selectedMode = CameraMode.entries.firstOrNull { it.sessionMode == camera.sessionMode }
+            ?: CameraMode.PHOTO
 
-        val errorBanner = (streams.sessionState as? CameraSessionState.Error)?.message
+        val effectiveHighRes = if (activeLogical != null && activeLens != null) {
+            UltraHighResFilter.effectiveCapabilities(activeLogical, activeLens)
+        } else {
+            UltraHighResCapabilities.UNSUPPORTED
+        }
+        val isVideoMode = selectedMode == CameraMode.PRO_VIDEO
+        val isHighResAvailable = if (isVideoMode) {
+            effectiveHighRes.supportsHighResVideo
+        } else {
+            effectiveHighRes.supportsHighResPhoto
+        }
+        val isHighResEnabled = isHighResAvailable && camera.proSettings.isHighResEnabled
+        val highResBadgeLabel = if (isVideoMode) {
+            effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
+        } else {
+            effectiveHighRes.primaryPhotoBadgeLabel
+        }
+
+        val desiredAspectRatio = if (isVideoMode) 16f / 9f else 4f / 3f
+        val resolvedPreviewSize = activeLens?.let {
+            cameraController.resolvePreviewSize(it, targetAspectRatio = desiredAspectRatio)
+        } ?: streaming?.previewSize ?: CameraSize(1920, 1440)
+
+        val lastPhotoTs = captureEngine.lastCapturedPhoto.value?.timestampMillis ?: 0L
+        val useVideoThumb = capture.latestVideoUri != null &&
+            (capture.latestPhotoUri == null || capture.lastRecordedVideoTimestamp >= lastPhotoTs)
+        val latestMediaUri = if (useVideoThumb) capture.latestVideoUri else capture.latestPhotoUri
+
+        val errorBanner = (camera.sessionState as? CameraSessionState.Error)?.message
 
         ViewfinderUiState(
             hasCameraPermission = local.hasCameraPermission,
-            sessionState = streams.sessionState,
-            selectedMode = local.selectedMode,
+            hasAudioPermission = local.hasAudioPermission,
+            sessionState = camera.sessionState,
+            selectedMode = selectedMode,
             activeFacing = activeFacing,
             availableLenses = availableLenses,
             activeLens = activeLens,
@@ -100,9 +155,14 @@ class ViewfinderViewModel(
                 ?: 90,
             zoomRatio = streaming?.zoomRatio ?: activeLens?.zoomFactor ?: 1f,
             zoomRange = activeLogical?.zoomRatioRange ?: (1f..1f),
-            flashMode = streams.flashMode,
-            isCapturing = streams.isCapturing,
-            latestPhotoUri = streams.latestPhotoUri,
+            flashMode = camera.flashMode,
+            isHighResAvailable = isHighResAvailable,
+            isHighResEnabled = isHighResEnabled,
+            highResBadgeLabel = highResBadgeLabel,
+            isCapturing = capture.isCapturing,
+            recordingState = capture.recordingState,
+            latestMediaUri = latestMediaUri,
+            latestMediaIsVideo = useVideoThumb,
             canSwitchFacing = inventory != null &&
                 inventory.primaryBackCamera != null &&
                 inventory.primaryFrontCamera != null,
@@ -123,14 +183,28 @@ class ViewfinderViewModel(
         }
     }
 
+    fun onAudioPermissionStatusChanged(granted: Boolean) {
+        localState.update { it.copy(hasAudioPermission = granted) }
+    }
+
     fun onResume() {
         if (!localState.value.hasCameraPermission) return
         startCameraPipeline()
     }
 
     fun onPause() {
-        cameraController.close()
-        captureEngine.closeImageReader()
+        if (videoCaptureEngine.isRecordingOrBusy) {
+            viewModelScope.launch {
+                withContext(NonCancellable) {
+                    videoCaptureEngine.stopIfRecording()
+                    cameraController.close()
+                    captureEngine.closeImageReader()
+                }
+            }
+        } else {
+            cameraController.close()
+            captureEngine.closeImageReader()
+        }
     }
 
     fun onSurfaceAvailable(surface: Surface, previewSize: CameraSize) {
@@ -142,11 +216,20 @@ class ViewfinderViewModel(
     }
 
     fun onSelectLens(lens: PhysicalLensInfo) {
+        if (videoCaptureEngine.isRecordingOrBusy) return
         cameraController.switchLens(lens)
     }
 
     fun onSwitchFacing() {
+        if (videoCaptureEngine.isRecordingOrBusy) return
         cameraController.switchFacing()
+    }
+
+    fun onPinchZoom(zoomDeltaFactor: Float) {
+        if (!uiState.value.isStreaming) return
+        val currentZoom = uiState.value.zoomRatio
+        val nextZoom = currentZoom * zoomDeltaFactor
+        cameraController.setZoomRatio(nextZoom)
     }
 
     fun onCycleFlashMode() {
@@ -159,7 +242,16 @@ class ViewfinderViewModel(
     }
 
     fun onSelectMode(mode: CameraMode) {
-        localState.update { it.copy(selectedMode = mode) }
+        if (videoCaptureEngine.isRecordingOrBusy) return
+        cameraController.setSessionMode(mode.sessionMode)
+    }
+
+    fun onToggleHighRes() {
+        val state = uiState.value
+        if (!state.isHighResAvailable || videoCaptureEngine.isRecordingOrBusy || captureEngine.isCapturing.value) {
+            return
+        }
+        cameraController.setHighResEnabled(!state.isHighResEnabled)
     }
 
     fun onTapToFocus(normalizedX: Float, normalizedY: Float) {
@@ -189,13 +281,47 @@ class ViewfinderViewModel(
         }
     }
 
-    fun onCapturePhoto(deviceClockwiseDegrees: Int) {
-        if (!uiState.value.isStreaming || captureEngine.isCapturing.value) return
+    fun onPrimaryShutterClick(deviceClockwiseDegrees: Int) {
+        val state = uiState.value
+        if (!state.isStreaming) return
+
+        if (state.isVideoMode) {
+            handleVideoShutterToggle(deviceClockwiseDegrees, state.hasAudioPermission)
+        } else {
+            if (captureEngine.isCapturing.value) return
+            viewModelScope.launch {
+                captureEngine.capturePhoto(deviceClockwiseDegrees)
+                    .onFailure { error ->
+                        showTransientStatus(error.message ?: "Capture failed")
+                    }
+            }
+        }
+    }
+
+    private fun handleVideoShutterToggle(
+        deviceClockwiseDegrees: Int,
+        recordAudio: Boolean,
+    ) {
         viewModelScope.launch {
-            captureEngine.capturePhoto(deviceClockwiseDegrees)
-                .onFailure { error ->
-                    showTransientStatus(error.message ?: "Capture failed")
+            when (videoCaptureEngine.recordingState.value) {
+                is VideoRecordingState.Idle -> {
+                    videoCaptureEngine.startRecording(
+                        deviceClockwiseDegrees = deviceClockwiseDegrees,
+                        recordAudio = recordAudio,
+                    ).onFailure { error ->
+                        showTransientStatus(error.message ?: "Failed to start recording")
+                    }
                 }
+
+                is VideoRecordingState.Recording -> {
+                    videoCaptureEngine.stopRecording()
+                        .onFailure { error ->
+                            showTransientStatus(error.message ?: "Failed to save video")
+                        }
+                }
+
+                VideoRecordingState.Preparing, VideoRecordingState.Finalizing -> Unit
+            }
         }
     }
 
@@ -229,12 +355,20 @@ class ViewfinderViewModel(
         }
     }
 
-    private data class CameraStreamsSnapshot(
+    private data class PrimaryCameraStreams(
         val inventory: CameraInventory?,
         val sessionState: CameraSessionState,
+        val sessionMode: CaptureSessionMode,
         val flashMode: FlashMode,
+        val proSettings: ProCameraSettings,
+    )
+
+    private data class CaptureStreamsSnapshot(
         val isCapturing: Boolean,
-        val latestPhotoUri: android.net.Uri?,
+        val latestPhotoUri: Uri?,
+        val recordingState: VideoRecordingState,
+        val latestVideoUri: Uri?,
+        val lastRecordedVideoTimestamp: Long,
     )
 
     companion object {

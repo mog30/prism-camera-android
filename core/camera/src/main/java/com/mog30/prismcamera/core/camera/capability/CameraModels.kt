@@ -54,6 +54,8 @@ data class PhysicalLensInfo(
     val supportsManualSensor: Boolean,
     val supportsRaw: Boolean,
     val supportsUltraHighResolution: Boolean,
+    val proCapabilities: ProCapabilities = ProCapabilities.EMPTY,
+    val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
 )
 
 data class LogicalCameraInfo(
@@ -68,6 +70,8 @@ data class LogicalCameraInfo(
     val supportedAeFpsRanges: List<IntRange>,
     val physicalLenses: List<PhysicalLensInfo>,
     val defaultLens: PhysicalLensInfo,
+    val proCapabilities: ProCapabilities = ProCapabilities.EMPTY,
+    val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
 )
 
 data class CameraInventory(

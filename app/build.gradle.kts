@@ -57,6 +57,7 @@ dependencies {
     implementation(project(":core:camera"))
     implementation(project(":core:ui"))
     implementation(project(":feature:viewfinder"))
+    implementation(project(":feature:pro"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

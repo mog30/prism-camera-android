@@ -5,11 +5,18 @@ import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HardwareLevel
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
+import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.FlashMode
 import com.mog30.prismcamera.core.camera.session.CameraSessionState
 
-enum class CameraMode(val label: String) {
-    PHOTO("Photo"),
+enum class CameraMode(
+    val label: String,
+    val sessionMode: CaptureSessionMode,
+) {
+    PHOTO("Photo", CaptureSessionMode.AUTO_PHOTO),
+    PRO_PHOTO("Pro", CaptureSessionMode.PRO_PHOTO),
+    PRO_VIDEO("Pro Video", CaptureSessionMode.PRO_VIDEO),
 }
 
 data class FocusIndicatorState(
@@ -20,6 +27,7 @@ data class FocusIndicatorState(
 
 data class ViewfinderUiState(
     val hasCameraPermission: Boolean = false,
+    val hasAudioPermission: Boolean = false,
     val sessionState: CameraSessionState = CameraSessionState.Closed,
     val selectedMode: CameraMode = CameraMode.PHOTO,
     val activeFacing: LensFacing = LensFacing.BACK,
@@ -32,12 +40,26 @@ data class ViewfinderUiState(
     val zoomRatio: Float = 1f,
     val zoomRange: ClosedFloatingPointRange<Float> = 1f..1f,
     val flashMode: FlashMode = FlashMode.OFF,
+    val isHighResAvailable: Boolean = false,
+    val isHighResEnabled: Boolean = false,
+    val highResBadgeLabel: String? = null,
     val isCapturing: Boolean = false,
-    val latestPhotoUri: Uri? = null,
+    val recordingState: VideoRecordingState = VideoRecordingState.Idle,
+    val latestMediaUri: Uri? = null,
+    val latestMediaIsVideo: Boolean = false,
     val canSwitchFacing: Boolean = false,
     val focusIndicator: FocusIndicatorState? = null,
     val statusMessage: String? = null,
 ) {
     val isStreaming: Boolean
         get() = sessionState is CameraSessionState.Streaming
+
+    val isVideoMode: Boolean
+        get() = selectedMode == CameraMode.PRO_VIDEO
+
+    val isRecordingVideo: Boolean
+        get() = recordingState is VideoRecordingState.Recording
+
+    val isRecordingBusy: Boolean
+        get() = recordingState !is VideoRecordingState.Idle
 }

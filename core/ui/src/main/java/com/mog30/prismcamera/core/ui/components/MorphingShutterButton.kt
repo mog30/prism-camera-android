@@ -33,20 +33,30 @@ import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
 import androidx.graphics.shapes.toPath
 
+enum class ShutterButtonMode {
+    PHOTO,
+    VIDEO,
+}
+
 /**
  * Material 3 Expressive morphing camera shutter button.
  *
- * Uses [Morph] between [MaterialShapes.Circle] and [MaterialShapes.Cookie9Sided] driven by
- * [MaterialTheme.motionScheme] spatial springs for geometry and effects springs for colors.
+ * - [ShutterButtonMode.PHOTO]: morphs [MaterialShapes.Circle] <-> [MaterialShapes.Cookie9Sided]
+ *   on press / active capture.
+ * - [ShutterButtonMode.VIDEO]: morphs [MaterialShapes.Circle] <-> [MaterialShapes.Square]
+ *   between idle and active video recording.
+ *
+ * Geometry uses [MaterialTheme.motionScheme] spatial springs; colors use effects springs.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun MorphingShutterButton(
-    isCapturing: Boolean,
+    isActive: Boolean,
     enabled: Boolean,
     contentDescriptionText: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    mode: ShutterButtonMode = ShutterButtonMode.PHOTO,
     diameter: Dp = 80.dp,
 ) {
     val haptic = LocalHapticFeedback.current
@@ -54,19 +64,35 @@ fun MorphingShutterButton(
     val isPressed by interactionSource.collectIsPressedAsState()
 
     val motionScheme = MaterialTheme.motionScheme
-    val morph = remember {
-        Morph(start = MaterialShapes.Circle, end = MaterialShapes.Cookie9Sided)
+    val morph = remember(mode) {
+        when (mode) {
+            ShutterButtonMode.PHOTO -> Morph(
+                start = MaterialShapes.Circle,
+                end = MaterialShapes.Cookie9Sided,
+            )
+
+            ShutterButtonMode.VIDEO -> Morph(
+                start = MaterialShapes.Circle,
+                end = MaterialShapes.Square,
+            )
+        }
+    }
+
+    val morphTarget = when (mode) {
+        ShutterButtonMode.PHOTO -> if (isActive || isPressed) 1f else 0f
+        ShutterButtonMode.VIDEO -> if (isActive) 1f else 0f
     }
 
     val morphProgress by animateFloatAsState(
-        targetValue = if (isCapturing || isPressed) 1f else 0f,
+        targetValue = morphTarget,
         animationSpec = motionScheme.defaultSpatialSpec(),
         label = "shutterMorphProgress",
     )
 
     val innerScale by animateFloatAsState(
         targetValue = when {
-            isCapturing -> 0.78f
+            mode == ShutterButtonMode.VIDEO && isActive -> 0.56f
+            isActive -> 0.78f
             isPressed -> 0.88f
             else -> 1f
         },
@@ -78,7 +104,8 @@ fun MorphingShutterButton(
     val fillColor by animateColorAsState(
         targetValue = when {
             !enabled -> colorScheme.surfaceContainerHighest
-            isCapturing -> colorScheme.primary
+            mode == ShutterButtonMode.VIDEO -> colorScheme.error
+            isActive -> colorScheme.primary
             else -> colorScheme.onSurface
         },
         animationSpec = motionScheme.defaultEffectsSpec(),
@@ -86,10 +113,19 @@ fun MorphingShutterButton(
     )
 
     val ringColor by animateColorAsState(
-        targetValue = if (enabled) colorScheme.onSurface else colorScheme.outlineVariant,
+        targetValue = when {
+            !enabled -> colorScheme.outlineVariant
+            mode == ShutterButtonMode.VIDEO && isActive -> colorScheme.error
+            else -> colorScheme.onSurface
+        },
         animationSpec = motionScheme.defaultEffectsSpec(),
         label = "shutterRingColor",
     )
+
+    val clickableEnabled = when (mode) {
+        ShutterButtonMode.PHOTO -> enabled && !isActive
+        ShutterButtonMode.VIDEO -> enabled
+    }
 
     Box(
         modifier = modifier
@@ -99,7 +135,7 @@ fun MorphingShutterButton(
                 contentDescription = contentDescriptionText
             }
             .clickable(
-                enabled = enabled && !isCapturing,
+                enabled = clickableEnabled,
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = {

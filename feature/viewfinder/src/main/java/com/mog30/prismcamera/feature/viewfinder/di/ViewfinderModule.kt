@@ -9,6 +9,7 @@ val viewfinderModule = module {
         ViewfinderViewModel(
             cameraController = get(),
             captureEngine = get(),
+            videoCaptureEngine = get(),
         )
     }
 }

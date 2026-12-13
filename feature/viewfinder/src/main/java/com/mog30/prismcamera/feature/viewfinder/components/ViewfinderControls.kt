@@ -33,6 +33,8 @@ import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroupDefaults
@@ -72,8 +74,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.mog30.prismcamera.core.camera.capability.HardwareLevel
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.FlashMode
+import com.mog30.prismcamera.core.camera.request.ProValueFormatter
 import com.mog30.prismcamera.core.ui.components.MorphingShutterButton
+import com.mog30.prismcamera.core.ui.components.ShutterButtonMode
 import com.mog30.prismcamera.core.ui.theme.tabularNumbers
 import com.mog30.prismcamera.feature.viewfinder.CameraMode
 import com.mog30.prismcamera.feature.viewfinder.FocusIndicatorState
@@ -93,7 +98,12 @@ fun TopCameraHudBar(
     zoomRatio: Float,
     activePhysicalCameraId: String?,
     hardwareLevel: HardwareLevel?,
+    isHighResAvailable: Boolean,
+    isHighResEnabled: Boolean,
+    highResBadgeLabel: String?,
+    controlsLocked: Boolean,
     onCycleFlashMode: () -> Unit,
+    onToggleHighRes: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val flashIcon = when (flashMode) {
@@ -114,20 +124,39 @@ fun TopCameraHudBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FilledIconToggleButton(
-            checked = flashMode != FlashMode.OFF,
-            onCheckedChange = { onCycleFlashMode() },
-            shapes = IconButtonDefaults.toggleableShapes(),
-            modifier = Modifier.size(
-                IconButtonDefaults.smallContainerSize(
-                    widthOption = IconButtonDefaults.IconButtonWidthOption.Uniform,
-                ),
-            ),
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = flashIcon,
-                contentDescription = flashDescription,
-            )
+            FilledIconToggleButton(
+                checked = flashMode != FlashMode.OFF,
+                onCheckedChange = { onCycleFlashMode() },
+                shapes = IconButtonDefaults.toggleableShapes(),
+                modifier = Modifier.size(
+                    IconButtonDefaults.smallContainerSize(
+                        widthOption = IconButtonDefaults.IconButtonWidthOption.Uniform,
+                    ),
+                ),
+            ) {
+                Icon(
+                    imageVector = flashIcon,
+                    contentDescription = flashDescription,
+                )
+            }
+
+            if (isHighResAvailable && highResBadgeLabel != null) {
+                ToggleButton(
+                    checked = isHighResEnabled,
+                    enabled = !controlsLocked,
+                    onCheckedChange = { onToggleHighRes() },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = highResBadgeLabel,
+                        style = MaterialTheme.typography.labelMediumEmphasized.tabularNumbers(),
+                    )
+                }
+            }
         }
 
         Surface(
@@ -145,6 +174,13 @@ fun TopCameraHudBar(
                     style = MaterialTheme.typography.labelMediumEmphasized.tabularNumbers(),
                     color = MaterialTheme.colorScheme.primary,
                 )
+                if (isHighResEnabled) {
+                    Text(
+                        text = "HI-RES",
+                        style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 if (activePhysicalCameraId != null) {
                     Text(
                         text = "ID $activePhysicalCameraId",
@@ -234,16 +270,19 @@ fun LensSwitcherBar(
 }
 
 /**
- * Primary capture deck: latest photo thumbnail, morphing shutter button, and front/back switch.
+ * Primary capture deck: latest media thumbnail, morphing shutter button (Photo or Video),
+ * and front/back camera flip button.
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ShutterControlRow(
-    isCapturing: Boolean,
+    shutterMode: ShutterButtonMode,
+    isShutterActive: Boolean,
     shutterEnabled: Boolean,
     canSwitchFacing: Boolean,
-    latestPhotoUri: Uri?,
-    onCaptureClick: () -> Unit,
+    controlsLocked: Boolean,
+    latestMediaUri: Uri?,
+    onShutterClick: () -> Unit,
     onSwitchFacingClick: () -> Unit,
     onOpenGalleryClick: (Uri) -> Unit,
     modifier: Modifier = Modifier,
@@ -255,6 +294,11 @@ fun ShutterControlRow(
         label = "cameraFlipRotation",
     )
 
+    val shutterDescription = when (shutterMode) {
+        ShutterButtonMode.PHOTO -> "Capture photo"
+        ShutterButtonMode.VIDEO -> if (isShutterActive) "Stop recording" else "Start recording"
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -263,15 +307,17 @@ fun ShutterControlRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LatestPhotoThumbnailButton(
-            latestPhotoUri = latestPhotoUri,
+            latestPhotoUri = latestMediaUri,
+            enabled = !controlsLocked,
             onOpenGalleryClick = onOpenGalleryClick,
         )
 
         MorphingShutterButton(
-            isCapturing = isCapturing,
+            mode = shutterMode,
+            isActive = isShutterActive,
             enabled = shutterEnabled,
-            contentDescriptionText = "Capture photo",
-            onClick = onCaptureClick,
+            contentDescriptionText = shutterDescription,
+            onClick = onShutterClick,
         )
 
         FilledTonalIconButton(
@@ -279,7 +325,7 @@ fun ShutterControlRow(
                 flipRotationTarget += 180f
                 onSwitchFacingClick()
             },
-            enabled = canSwitchFacing && !isCapturing,
+            enabled = canSwitchFacing && !controlsLocked,
             shapes = IconButtonDefaults.shapes(),
             modifier = Modifier.size(
                 IconButtonDefaults.mediumContainerSize(
@@ -296,9 +342,59 @@ fun ShutterControlRow(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun RecordingTimerPill(
+    recordingState: VideoRecordingState,
+    modifier: Modifier = Modifier,
+) {
+    val active = recordingState as? VideoRecordingState.Recording ?: return
+    val totalSeconds = active.elapsedMs / 1_000L
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    val timerText = String.format(Locale.US, "%02d:%02d", minutes, seconds)
+
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.largeIncreased,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(MaterialTheme.shapes.extraSmall)
+                    .background(MaterialTheme.colorScheme.error),
+            )
+            Text(
+                text = timerText,
+                style = MaterialTheme.typography.labelMediumEmphasized.tabularNumbers(),
+                color = MaterialTheme.colorScheme.error,
+            )
+            Text(
+                text = "${ProValueFormatter.formatResolution(active.size)} · ${active.targetFps} FPS",
+                style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Icon(
+                imageVector = if (active.hasAudio) Icons.Rounded.Mic else Icons.Rounded.MicOff,
+                contentDescription = if (active.hasAudio) "Audio enabled" else "Audio muted",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun LatestPhotoThumbnailButton(
     latestPhotoUri: Uri?,
+    enabled: Boolean,
     onOpenGalleryClick: (Uri) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -324,9 +420,9 @@ private fun LatestPhotoThumbnailButton(
             .clip(shape)
             .semantics {
                 role = Role.Button
-                contentDescription = "Open latest photo"
+                contentDescription = "Open latest media"
             }
-            .clickable(enabled = latestPhotoUri != null) {
+            .clickable(enabled = enabled && latestPhotoUri != null) {
                 latestPhotoUri?.let(onOpenGalleryClick)
             },
         shape = shape,
@@ -365,6 +461,7 @@ private fun LatestPhotoThumbnailButton(
 fun CameraModeFloatingToolbar(
     isPortrait: Boolean,
     selectedMode: CameraMode,
+    enabled: Boolean,
     onSelectMode: (CameraMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -382,7 +479,8 @@ fun CameraModeFloatingToolbar(
                 val selected = mode == selectedMode
                 ToggleButton(
                     checked = selected,
-                    onCheckedChange = { onSelectMode(mode) },
+                    enabled = enabled,
+                    onCheckedChange = { if (!selected) onSelectMode(mode) },
                     modifier = Modifier.semantics { role = Role.RadioButton },
                 ) {
                     Text(
@@ -403,7 +501,8 @@ fun CameraModeFloatingToolbar(
                 val selected = mode == selectedMode
                 ToggleButton(
                     checked = selected,
-                    onCheckedChange = { onSelectMode(mode) },
+                    enabled = enabled,
+                    onCheckedChange = { if (!selected) onSelectMode(mode) },
                     modifier = Modifier.semantics { role = Role.RadioButton },
                 ) {
                     Text(

@@ -27,6 +27,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -37,9 +40,14 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
+import com.mog30.prismcamera.core.ui.components.ShutterButtonMode
+import com.mog30.prismcamera.feature.pro.components.ProControlsOverlay
+import com.mog30.prismcamera.feature.pro.components.ProTelemetryStrip
 import com.mog30.prismcamera.feature.viewfinder.components.CameraModeFloatingToolbar
 import com.mog30.prismcamera.feature.viewfinder.components.CameraPermissionScreen
 import com.mog30.prismcamera.feature.viewfinder.components.LensSwitcherBar
+import com.mog30.prismcamera.feature.viewfinder.components.RecordingTimerPill
 import com.mog30.prismcamera.feature.viewfinder.components.ShutterControlRow
 import com.mog30.prismcamera.feature.viewfinder.components.TapToFocusOverlay
 import com.mog30.prismcamera.feature.viewfinder.components.TopCameraHudBar
@@ -56,21 +64,49 @@ fun ViewfinderRoute(
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val deviceClockwiseDegrees by rememberDeviceClockwiseDegrees()
+    var audioPermissionRequested by rememberSaveable { mutableStateOf(false) }
 
-    val permissionLauncher = rememberLauncherForActivityResult(
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         viewModel.onPermissionStatusChanged(granted)
     }
 
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.onAudioPermissionStatusChanged(granted)
+    }
+
     LaunchedEffect(Unit) {
-        val granted = ContextCompat.checkSelfPermission(
+        val cameraGranted = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
-        viewModel.onPermissionStatusChanged(granted)
-        if (!granted) {
-            permissionLauncher.launch(Manifest.permission.CAMERA)
+        viewModel.onPermissionStatusChanged(cameraGranted)
+        if (!cameraGranted) {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+
+        val audioGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        viewModel.onAudioPermissionStatusChanged(audioGranted)
+    }
+
+    // Request RECORD_AUDIO once when entering Pro Video (recording still works muted if denied).
+    LaunchedEffect(uiState.selectedMode, uiState.hasCameraPermission) {
+        if (uiState.selectedMode == CameraMode.PRO_VIDEO && uiState.hasCameraPermission) {
+            val audioGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            viewModel.onAudioPermissionStatusChanged(audioGranted)
+            if (!audioGranted && !audioPermissionRequested) {
+                audioPermissionRequested = true
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
 
@@ -80,6 +116,11 @@ fun ViewfinderRoute(
             Manifest.permission.CAMERA,
         ) == PackageManager.PERMISSION_GRANTED
         viewModel.onPermissionStatusChanged(granted)
+        val audioGranted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        viewModel.onAudioPermissionStatusChanged(audioGranted)
         if (granted) {
             viewModel.onResume()
         }
@@ -91,7 +132,7 @@ fun ViewfinderRoute(
 
     if (!uiState.hasCameraPermission) {
         CameraPermissionScreen(
-            onRequestPermission = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+            onRequestPermission = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
             modifier = modifier,
         )
         return
@@ -106,12 +147,20 @@ fun ViewfinderRoute(
         onSurfaceAvailable = viewModel::onSurfaceAvailable,
         onSurfaceDestroyed = viewModel::onSurfaceDestroyed,
         onTapToFocus = viewModel::onTapToFocus,
+        onPinchZoom = viewModel::onPinchZoom,
         onSelectLens = viewModel::onSelectLens,
         onSwitchFacing = viewModel::onSwitchFacing,
         onCycleFlashMode = viewModel::onCycleFlashMode,
+        onToggleHighRes = viewModel::onToggleHighRes,
         onSelectMode = viewModel::onSelectMode,
-        onCaptureClick = { viewModel.onCapturePhoto(deviceClockwiseDegrees) },
-        onOpenGalleryClick = { uri -> openInSystemGallery(context, uri) },
+        onShutterClick = { viewModel.onPrimaryShutterClick(deviceClockwiseDegrees) },
+        onOpenGalleryClick = { uri ->
+            openInSystemGallery(
+                context = context,
+                uri = uri,
+                isVideo = uiState.latestMediaIsVideo,
+            )
+        },
         modifier = modifier,
     )
 }
@@ -124,15 +173,22 @@ private fun ViewfinderScreen(
     onSurfaceAvailable: (android.view.Surface, com.mog30.prismcamera.core.camera.capability.CameraSize) -> Unit,
     onSurfaceDestroyed: (android.view.Surface) -> Unit,
     onTapToFocus: (Float, Float) -> Unit,
+    onPinchZoom: (Float) -> Unit,
     onSelectLens: (com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo) -> Unit,
     onSwitchFacing: () -> Unit,
     onCycleFlashMode: () -> Unit,
+    onToggleHighRes: () -> Unit,
     onSelectMode: (CameraMode) -> Unit,
-    onCaptureClick: () -> Unit,
+    onShutterClick: () -> Unit,
     onOpenGalleryClick: (Uri) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val motionScheme = MaterialTheme.motionScheme
+    val shutterMode = if (uiState.isVideoMode) ShutterButtonMode.VIDEO else ShutterButtonMode.PHOTO
+    val isShutterActive = if (uiState.isVideoMode) uiState.isRecordingVideo else uiState.isCapturing
+    val shutterEnabled = uiState.isStreaming &&
+        uiState.recordingState !is VideoRecordingState.Preparing &&
+        uiState.recordingState !is VideoRecordingState.Finalizing
 
     Box(
         modifier = modifier
@@ -143,6 +199,7 @@ private fun ViewfinderScreen(
         CameraModeFloatingToolbar(
             isPortrait = isPortrait,
             selectedMode = uiState.selectedMode,
+            enabled = !uiState.isRecordingBusy,
             onSelectMode = onSelectMode,
             modifier = if (isPortrait) {
                 Modifier
@@ -159,7 +216,7 @@ private fun ViewfinderScreen(
             },
         )
 
-        // Live Camera2 preview surface + spring-animated tap-to-focus reticle.
+        // Live Camera2 preview surface + pinch zoom + spring-animated tap-to-focus reticle.
         Box(modifier = Modifier.fillMaxSize()) {
             CameraPreviewSurface(
                 previewSize = uiState.previewSize,
@@ -167,6 +224,7 @@ private fun ViewfinderScreen(
                 onSurfaceAvailable = onSurfaceAvailable,
                 onSurfaceDestroyed = onSurfaceDestroyed,
                 onTapToFocus = onTapToFocus,
+                onPinchZoom = onPinchZoom,
                 modifier = Modifier.fillMaxSize(),
             )
             TapToFocusOverlay(
@@ -175,44 +233,60 @@ private fun ViewfinderScreen(
             )
         }
 
-        // Top HUD bar (flash toggle + zoom / physical ID telemetry).
-        TopCameraHudBar(
-            flashMode = uiState.flashMode,
-            zoomRatio = uiState.zoomRatio,
-            activePhysicalCameraId = uiState.activePhysicalCameraId,
-            hardwareLevel = uiState.hardwareLevel,
-            onCycleFlashMode = onCycleFlashMode,
+        // Top HUD stack: flash + zoom/ID telemetry + live Pro sensor readout + recording timer.
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding(),
-        )
-
-        // Transient status / error banner using M3 Expressive Effects spring.
-        AnimatedVisibility(
-            visible = uiState.statusMessage != null,
-            enter = fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
-            exit = fadeOut(animationSpec = motionScheme.defaultEffectsSpec()),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 68.dp, start = 24.dp, end = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            uiState.statusMessage?.let { message ->
-                Surface(
-                    shape = MaterialTheme.shapes.largeIncreased,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f),
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                ) {
-                    Text(
-                        text = message,
-                        style = MaterialTheme.typography.labelMediumEmphasized,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    )
+            TopCameraHudBar(
+                flashMode = uiState.flashMode,
+                zoomRatio = uiState.zoomRatio,
+                activePhysicalCameraId = uiState.activePhysicalCameraId,
+                hardwareLevel = uiState.hardwareLevel,
+                isHighResAvailable = uiState.isHighResAvailable,
+                isHighResEnabled = uiState.isHighResEnabled,
+                highResBadgeLabel = uiState.highResBadgeLabel,
+                controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
+                onCycleFlashMode = onCycleFlashMode,
+                onToggleHighRes = onToggleHighRes,
+            )
+
+            AnimatedVisibility(
+                visible = uiState.isRecordingVideo,
+                enter = fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
+                exit = fadeOut(animationSpec = motionScheme.fastEffectsSpec()),
+            ) {
+                RecordingTimerPill(recordingState = uiState.recordingState)
+            }
+
+            ProTelemetryStrip()
+
+            AnimatedVisibility(
+                visible = uiState.statusMessage != null,
+                enter = fadeIn(animationSpec = motionScheme.fastEffectsSpec()),
+                exit = fadeOut(animationSpec = motionScheme.defaultEffectsSpec()),
+            ) {
+                uiState.statusMessage?.let { message ->
+                    Surface(
+                        shape = MaterialTheme.shapes.largeIncreased,
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f),
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 24.dp),
+                    ) {
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.labelMediumEmphasized,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
                 }
             }
         }
 
-        // Bottom control cluster: lens connected button group + shutter deck above FloatingToolbar.
+        // Bottom control cluster: Pro manual controls + lens connected button group + shutter deck.
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -225,20 +299,26 @@ private fun ViewfinderScreen(
                     },
                 ),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            LensSwitcherBar(
-                lenses = uiState.availableLenses,
-                activeLens = uiState.activeLens,
-                onSelectLens = onSelectLens,
-            )
+            ProControlsOverlay()
+
+            if (!uiState.isRecordingBusy) {
+                LensSwitcherBar(
+                    lenses = uiState.availableLenses,
+                    activeLens = uiState.activeLens,
+                    onSelectLens = onSelectLens,
+                )
+            }
 
             ShutterControlRow(
-                isCapturing = uiState.isCapturing,
-                shutterEnabled = uiState.isStreaming,
+                shutterMode = shutterMode,
+                isShutterActive = isShutterActive,
+                shutterEnabled = shutterEnabled,
                 canSwitchFacing = uiState.canSwitchFacing,
-                latestPhotoUri = uiState.latestPhotoUri,
-                onCaptureClick = onCaptureClick,
+                controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
+                latestMediaUri = uiState.latestMediaUri,
+                onShutterClick = onShutterClick,
                 onSwitchFacingClick = onSwitchFacing,
                 onOpenGalleryClick = onOpenGalleryClick,
             )
@@ -249,9 +329,11 @@ private fun ViewfinderScreen(
 private fun openInSystemGallery(
     context: android.content.Context,
     uri: Uri,
+    isVideo: Boolean,
 ) {
+    val mimeType = if (isVideo) "video/mp4" else "image/jpeg"
     val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, "image/jpeg")
+        setDataAndType(uri, mimeType)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     runCatching { context.startActivity(intent) }

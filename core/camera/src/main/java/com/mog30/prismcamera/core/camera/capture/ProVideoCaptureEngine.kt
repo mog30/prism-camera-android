@@ -1,0 +1,296 @@
+package com.mog30.prismcamera.core.camera.capture
+
+import android.content.Context
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.SystemClock
+import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.session.ActiveSessionSnapshot
+import com.mog30.prismcamera.core.camera.session.AuxiliarySurfaceSpec
+import com.mog30.prismcamera.core.camera.session.PrismCameraController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+
+sealed interface VideoRecordingState {
+    data object Idle : VideoRecordingState
+    data object Preparing : VideoRecordingState
+    data class Recording(
+        val elapsedMs: Long,
+        val size: CameraSize,
+        val targetFps: Int,
+        val hasAudio: Boolean,
+    ) : VideoRecordingState
+
+    data object Finalizing : VideoRecordingState
+}
+
+/**
+ * Coordinates Pro Video recording using [MediaRecorder], [MediaStoreVideoSaver], and
+ * [PrismCameraController] (`TEMPLATE_RECORD`).
+ *
+ * Guarantees clean detachment of the recorder surface before stopping [MediaRecorder], safe
+ * fallback when microphone permission is denied, and full resource cleanup on `ON_PAUSE`.
+ */
+class ProVideoCaptureEngine(
+    private val appContext: Context,
+    private val cameraController: PrismCameraController,
+    private val mediaStoreVideoSaver: MediaStoreVideoSaver,
+) {
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val mutex = Mutex()
+
+    private val _recordingState = MutableStateFlow<VideoRecordingState>(VideoRecordingState.Idle)
+    val recordingState: StateFlow<VideoRecordingState> = _recordingState.asStateFlow()
+
+    private val _lastRecordedVideo = MutableStateFlow<RecordedVideo?>(null)
+    val lastRecordedVideo: StateFlow<RecordedVideo?> = _lastRecordedVideo.asStateFlow()
+
+    private val _latestVideoUri = MutableStateFlow<Uri?>(null)
+    val latestVideoUri: StateFlow<Uri?> = _latestVideoUri.asStateFlow()
+
+    private var activeRecorder: MediaRecorder? = null
+    private var activeEntry: PendingVideoEntry? = null
+    private var activeSpec: VideoRecordingSpec? = null
+    private var recordingStartUptimeMs: Long = 0L
+    private var tickerJob: Job? = null
+
+    val isRecordingOrBusy: Boolean
+        get() = _recordingState.value !is VideoRecordingState.Idle
+
+    suspend fun startRecording(
+        deviceClockwiseDegrees: Int,
+        recordAudio: Boolean,
+    ): Result<Unit> = mutex.withLock {
+        if (_recordingState.value !is VideoRecordingState.Idle) {
+            return Result.failure(IllegalStateException("Video recording is already active"))
+        }
+
+        _recordingState.value = VideoRecordingState.Preparing
+        var pendingEntry: PendingVideoEntry? = null
+        var recorder: MediaRecorder? = null
+
+        try {
+            val snapshot = fetchActiveSessionSnapshot()
+                ?: throw IllegalStateException("Camera session is not streaming")
+
+            val spec = VideoRecordingConfigCalculator.buildSpec(
+                logicalCamera = snapshot.logicalCamera,
+                proSettings = snapshot.proSettings,
+                deviceClockwiseDegrees = deviceClockwiseDegrees,
+                recordAudio = recordAudio,
+                activeLens = snapshot.activeLens,
+            ) ?: throw IllegalStateException("No supported video profile reported by camera HAL")
+
+            pendingEntry = mediaStoreVideoSaver.createPendingVideo()
+            recorder = prepareMediaRecorder(spec, pendingEntry)
+
+            val sessionReady = cameraController.configureRecordingTargets(
+                surfaces = listOf(
+                    AuxiliarySurfaceSpec(
+                        surface = recorder.surface,
+                        sensorPixelMode = spec.sensorPixelMode,
+                    ),
+                ),
+                isRecording = true,
+                reconfigureSession = true,
+            )
+            if (!sessionReady) {
+                throw IllegalStateException("Failed to configure CameraCaptureSession with video surface")
+            }
+
+            withContext(Dispatchers.IO) {
+                recorder.start()
+            }
+
+            activeRecorder = recorder
+            activeEntry = pendingEntry
+            activeSpec = spec
+            recordingStartUptimeMs = SystemClock.elapsedRealtime()
+
+            _recordingState.value = VideoRecordingState.Recording(
+                elapsedMs = 0L,
+                size = spec.size,
+                targetFps = spec.targetFps,
+                hasAudio = spec.recordAudio,
+            )
+            startDurationTicker()
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            runCatching {
+                cameraController.configureRecordingTargets(
+                    surfaces = emptyList(),
+                    isRecording = false,
+                    reconfigureSession = true,
+                )
+            }
+            releaseRecorderSafely(recorder)
+            pendingEntry?.let { mediaStoreVideoSaver.discardPendingVideo(it) }
+            clearActiveFields()
+            _recordingState.value = VideoRecordingState.Idle
+            Result.failure(t)
+        }
+    }
+
+    suspend fun stopRecording(): Result<RecordedVideo> = mutex.withLock {
+        val recorder = activeRecorder
+        val entry = activeEntry
+        val spec = activeSpec
+        if (recorder == null || entry == null || spec == null) {
+            _recordingState.value = VideoRecordingState.Idle
+            return Result.failure(IllegalStateException("No active video recording to stop"))
+        }
+
+        stopDurationTicker()
+        _recordingState.value = VideoRecordingState.Finalizing
+
+        val elapsedMs = (SystemClock.elapsedRealtime() - recordingStartUptimeMs).coerceAtLeast(0L)
+
+        // Detach the recorder surface from CameraCaptureSession FIRST so Camera2 stops queuing
+        // frames before MediaRecorder.stop() finalizes the MP4 container.
+        runCatching {
+            cameraController.configureRecordingTargets(
+                surfaces = emptyList(),
+                isRecording = false,
+                reconfigureSession = true,
+            )
+        }
+
+        val stopResult = withContext(Dispatchers.IO) {
+            try {
+                recorder.stop()
+                Result.success(Unit)
+            } catch (runtime: RuntimeException) {
+                // Occurs if stopped immediately (< ~300ms) before any encoded video frame arrived.
+                Result.failure(runtime)
+            } finally {
+                releaseRecorderSafely(recorder)
+            }
+        }
+
+        clearActiveFields()
+
+        return try {
+            if (stopResult.isSuccess) {
+                val published = mediaStoreVideoSaver.publishVideo(
+                    entry = entry,
+                    spec = spec,
+                    durationMs = elapsedMs,
+                )
+                _lastRecordedVideo.value = published
+                _latestVideoUri.value = published.uri
+                Result.success(published)
+            } else {
+                mediaStoreVideoSaver.discardPendingVideo(entry)
+                Result.failure(
+                    stopResult.exceptionOrNull()
+                        ?: IllegalStateException("Recording too short to save"),
+                )
+            }
+        } finally {
+            _recordingState.value = VideoRecordingState.Idle
+        }
+    }
+
+    /**
+     * Stops any active recording cleanly during `ON_PAUSE` without throwing.
+     */
+    suspend fun stopIfRecording() {
+        if (_recordingState.value is VideoRecordingState.Recording ||
+            _recordingState.value is VideoRecordingState.Preparing
+        ) {
+            stopRecording()
+        }
+    }
+
+    private suspend fun prepareMediaRecorder(
+        spec: VideoRecordingSpec,
+        entry: PendingVideoEntry,
+    ): MediaRecorder = withContext(Dispatchers.IO) {
+        MediaRecorder(appContext).apply {
+            setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            if (spec.recordAudio) {
+                setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            }
+            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            setOutputFile(entry.pfd.fileDescriptor)
+
+            val videoEncoder = when (spec.codec) {
+                VideoCodec.H264 -> MediaRecorder.VideoEncoder.H264
+                VideoCodec.HEVC -> MediaRecorder.VideoEncoder.HEVC
+            }
+            setVideoEncoder(videoEncoder)
+            setVideoSize(spec.size.width, spec.size.height)
+            setVideoFrameRate(spec.targetFps)
+            setCaptureRate(spec.targetFps.toDouble())
+            setVideoEncodingBitRate(spec.videoBitrateBps)
+            setOrientationHint(spec.orientationHintDegrees)
+
+            if (spec.recordAudio) {
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioEncodingBitRate(spec.audioBitrateBps)
+                setAudioSamplingRate(spec.audioSampleRateHz)
+                setAudioChannels(2)
+            }
+
+            prepare()
+        }
+    }
+
+    private fun startDurationTicker() {
+        stopDurationTicker()
+        tickerJob = engineScope.launch {
+            while (isActive) {
+                delay(DURATION_TICK_MS)
+                val elapsed = (SystemClock.elapsedRealtime() - recordingStartUptimeMs).coerceAtLeast(0L)
+                val current = _recordingState.value
+                if (current is VideoRecordingState.Recording) {
+                    _recordingState.value = current.copy(elapsedMs = elapsed)
+                }
+            }
+        }
+    }
+
+    private fun stopDurationTicker() {
+        tickerJob?.cancel()
+        tickerJob = null
+    }
+
+    private fun releaseRecorderSafely(recorder: MediaRecorder?) {
+        if (recorder == null) return
+        runCatching { recorder.reset() }
+        runCatching { recorder.release() }
+    }
+
+    private fun clearActiveFields() {
+        activeRecorder = null
+        activeEntry = null
+        activeSpec = null
+        recordingStartUptimeMs = 0L
+    }
+
+    private suspend fun fetchActiveSessionSnapshot(): ActiveSessionSnapshot? =
+        suspendCancellableCoroutine { continuation ->
+            cameraController.withActiveSession { snapshot ->
+                if (continuation.isActive) {
+                    continuation.resume(snapshot)
+                }
+            }
+        }
+
+    companion object {
+        private const val DURATION_TICK_MS = 100L
+    }
+}
