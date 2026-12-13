@@ -10,12 +10,15 @@ val viewfinderModule = module {
             cameraController = get(),
             captureEngine = get(),
             multiFrameCaptureEngine = get(),
+            panoramaCaptureEngine = get(),
             videoCaptureEngine = get(),
             sensorEngine = get(),
+            panoramaMotionTracker = get(),
             glPipeline = get(),
             photoPostProcessor = get(),
             nightStackProcessor = get(),
             astroStackProcessor = get(),
+            panoramaExportProcessor = get(),
         )
     }
 }

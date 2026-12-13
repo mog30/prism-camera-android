@@ -14,6 +14,8 @@ enum class CaptureSessionMode {
     NIGHT,
     ASTRO,
     HYPERLAPSE,
+    PANORAMA,
+    PANORAMA_360,
 }
 
 /**

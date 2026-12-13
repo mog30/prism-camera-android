@@ -1,6 +1,7 @@
 package com.mog30.prismcamera.feature.viewfinder
 
 import android.net.Uri
+import android.os.SystemClock
 import android.view.Surface
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -24,6 +25,8 @@ import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.capture.AutoPhotoCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureProgress
+import com.mog30.prismcamera.core.camera.capture.PanoramaCaptureEngine
+import com.mog30.prismcamera.core.camera.capture.PanoramaCaptureMode
 import com.mog30.prismcamera.core.camera.capture.ProVideoCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
@@ -40,7 +43,10 @@ import com.mog30.prismcamera.core.gl.pipeline.CameraGlPipeline
 import com.mog30.prismcamera.core.processing.astro.AstroStackMode
 import com.mog30.prismcamera.core.processing.astro.AstroStackProcessor
 import com.mog30.prismcamera.core.processing.night.NightStackProcessor
+import com.mog30.prismcamera.core.processing.panorama.PanoramaExportProcessor
 import com.mog30.prismcamera.core.sensors.engine.CameraMotionSensorEngine
+import com.mog30.prismcamera.core.sensors.panorama.PanoramaMotionTracker
+import com.mog30.prismcamera.core.sensors.panorama.PanoramaTrackingSnapshot
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -63,6 +69,10 @@ private data class LocalViewfinderState(
     val isLutPanelExpanded: Boolean = false,
     val astroStackMode: AstroStackMode = AstroStackMode.STAR_STACK,
     val saveAstroRawDng: Boolean = false,
+    val panoramaCaptureMode: PanoramaCaptureMode = PanoramaCaptureMode.STANDARD,
+    val panoramaTracking: PanoramaTrackingSnapshot = PanoramaTrackingSnapshot(),
+    val panoramaStitchStage: String? = null,
+    val panoramaStitchProgress: Float = 0f,
     val latestStackedPhotoUri: Uri? = null,
     val latestStackedPhotoTimestamp: Long = 0L,
     val focusIndicator: FocusIndicatorState? = null,
@@ -72,18 +82,21 @@ private data class LocalViewfinderState(
 /**
  * Presentation ViewModel for the viewfinder screen. Contains zero Camera2 API calls; delegates all
  * hardware discovery, session lifecycle, photo/video capture, multi-frame Night/Astro stacking,
- * Hyperlapse stabilization, Portrait Bokeh, and Live 3D LUT strictly to `:core:*` layers.
+ * Hyperlapse stabilization, Portrait Bokeh, Panorama stitching, and Live 3D LUT strictly to `:core:*` layers.
  */
 class ViewfinderViewModel(
     private val cameraController: PrismCameraController,
     private val captureEngine: AutoPhotoCaptureEngine,
     private val multiFrameCaptureEngine: MultiFrameCaptureEngine,
+    private val panoramaCaptureEngine: PanoramaCaptureEngine,
     private val videoCaptureEngine: ProVideoCaptureEngine,
     private val sensorEngine: CameraMotionSensorEngine,
+    private val panoramaMotionTracker: PanoramaMotionTracker,
     private val glPipeline: CameraGlPipeline,
     private val photoPostProcessor: LutPhotoPostProcessor,
     private val nightStackProcessor: NightStackProcessor,
     private val astroStackProcessor: AstroStackProcessor,
+    private val panoramaExportProcessor: PanoramaExportProcessor,
 ) : ViewModel() {
 
     private val localState = MutableStateFlow(LocalViewfinderState())
@@ -92,6 +105,8 @@ class ViewfinderViewModel(
     private var focusClearJob: Job? = null
     private var statusClearJob: Job? = null
     private var multiFrameJob: Job? = null
+    private var panoramaSweepJob: Job? = null
+    private var panoramaStitchJob: Job? = null
 
     private var displaySurface: Surface? = null
     private var displayPreviewSize: CameraSize = CameraSize(1920, 1440)
@@ -99,6 +114,8 @@ class ViewfinderViewModel(
     private var displaySurfaceHeight: Int = 0
     private var preferredPortraitVideo: Boolean = false
     private var preferredAstroSubMode: Boolean = false
+    private var activePanoramaFov: Pair<Float, Float> = 64f to 48f
+    private var activePanoramaDeviceDegrees: Int = 0
 
     @Volatile
     private var isGlPipelineActive: Boolean = false
@@ -113,6 +130,8 @@ class ViewfinderViewModel(
                 val mode = cameraController.sessionMode.value
                 val needsSensors = cameraController.isSuperSteadyEnabled.value ||
                     mode == CaptureSessionMode.NIGHT ||
+                    mode == CaptureSessionMode.PANORAMA ||
+                    mode == CaptureSessionMode.PANORAMA_360 ||
                     (mode == CaptureSessionMode.HYPERLAPSE && cameraController.hyperlapseSettings.value.stabilizeTrajectory)
                 if (needsSensors) {
                     sensorEngine.updateCameraGeometry(
@@ -236,10 +255,14 @@ class ViewfinderViewModel(
         val activeFacing = activeLogical?.facing ?: LensFacing.BACK
         val availableLenses = inventory?.lensesForFacing(activeFacing).orEmpty()
 
+        val hasGyro = sensorEngine.isGyroscopeAvailable
         val availableModes = buildList {
             add(CameraMode.PHOTO)
             add(CameraMode.PORTRAIT)
             add(CameraMode.NIGHT)
+            if (hasGyro) {
+                add(CameraMode.PANORAMA)
+            }
             add(CameraMode.PRO_PHOTO)
             add(CameraMode.PRO_VIDEO)
             add(CameraMode.HYPERLAPSE)
@@ -252,6 +275,7 @@ class ViewfinderViewModel(
             CaptureSessionMode.AUTO_PHOTO -> CameraMode.PHOTO
             CaptureSessionMode.PORTRAIT_PHOTO, CaptureSessionMode.PORTRAIT_VIDEO -> CameraMode.PORTRAIT
             CaptureSessionMode.NIGHT, CaptureSessionMode.ASTRO -> CameraMode.NIGHT
+            CaptureSessionMode.PANORAMA, CaptureSessionMode.PANORAMA_360 -> CameraMode.PANORAMA
             CaptureSessionMode.PRO_PHOTO -> CameraMode.PRO_PHOTO
             CaptureSessionMode.PRO_VIDEO -> CameraMode.PRO_VIDEO
             CaptureSessionMode.HYPERLAPSE -> CameraMode.HYPERLAPSE
@@ -262,6 +286,7 @@ class ViewfinderViewModel(
         val isPortraitVideo = camera.sessionMode == CaptureSessionMode.PORTRAIT_VIDEO
         val isNightMode = selectedMode == CameraMode.NIGHT
         val isAstroSubMode = camera.sessionMode == CaptureSessionMode.ASTRO
+        val isPanoramaMode = selectedMode == CameraMode.PANORAMA
         val isHyperlapseMode = selectedMode == CameraMode.HYPERLAPSE
         val isSlowMoMode = selectedMode == CameraMode.SLOW_MOTION
         val isVideoMode = selectedMode == CameraMode.PRO_VIDEO
@@ -272,17 +297,16 @@ class ViewfinderViewModel(
             UltraHighResCapabilities.UNSUPPORTED
         }
         val isHighResAvailable = when {
-            isSlowMoMode || isPortraitMode || isNightMode || isHyperlapseMode -> false
+            isSlowMoMode || isPortraitMode || isNightMode || isHyperlapseMode || isPanoramaMode -> false
             isVideoMode -> effectiveHighRes.supportsHighResVideo
             else -> effectiveHighRes.supportsHighResPhoto
         }
         val isHighResEnabled = isHighResAvailable && camera.proSettings.isHighResEnabled
         val highResBadgeLabel = when {
-            isSlowMoMode || isPortraitMode || isNightMode || isHyperlapseMode -> null
+            isSlowMoMode || isPortraitMode || isNightMode || isHyperlapseMode || isPanoramaMode -> null
             isVideoMode -> effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
             else -> effectiveHighRes.primaryPhotoBadgeLabel
         }
-        val hasGyro = sensorEngine.isGyroscopeAvailable
         val isSuperSteadyAvailable = isVideoMode && hasGyro
         val isSuperSteadyEnabled = isSuperSteadyAvailable && camera.isSuperSteadyEnabled
 
@@ -319,8 +343,8 @@ class ViewfinderViewModel(
             null
         }
 
-        val lutAllowed = !isSlowMoMode && !isNightMode
-        val usesGlPreview = !isSlowMoMode && !isNightMode && (
+        val lutAllowed = !isSlowMoMode && !isNightMode && !isPanoramaMode
+        val usesGlPreview = !isSlowMoMode && !isNightMode && !isPanoramaMode && (
             isSuperSteadyEnabled ||
                 (isHyperlapseMode && camera.extended.hyperlapseSettings.stabilizeTrajectory && hasGyro) ||
                 (lutAllowed && local.activeLutFilter.isActive) ||
@@ -368,6 +392,10 @@ class ViewfinderViewModel(
             supportsAstroRawDng = activeLogical?.supportsRawCapture == true,
             saveAstroRawDng = local.saveAstroRawDng && activeLogical?.supportsRawCapture == true,
             multiFrameProgress = camera.extended.multiFrameProgress,
+            panoramaCaptureMode = local.panoramaCaptureMode,
+            panoramaTracking = local.panoramaTracking,
+            panoramaStitchStage = local.panoramaStitchStage,
+            panoramaStitchProgress = local.panoramaStitchProgress,
             hyperlapseSettings = camera.extended.hyperlapseSettings,
             isGyroscopeAvailable = hasGyro,
             activeLutFilter = if (lutAllowed) local.activeLutFilter else LutFilterSpec.NONE,
@@ -432,6 +460,9 @@ class ViewfinderViewModel(
         multiFrameCaptureEngine.cancelActiveCapture()
         multiFrameJob?.cancel()
         multiFrameJob = null
+        abortPanoramaSweepInternal()
+        panoramaStitchJob?.cancel()
+        panoramaStitchJob = null
         viewModelScope.launch {
             withContext(NonCancellable) {
                 pipelineMutex.withLock {
@@ -447,6 +478,7 @@ class ViewfinderViewModel(
                     sensorEngine.stop()
                     captureEngine.closeImageReader()
                     multiFrameCaptureEngine.closeImageReaders()
+                    panoramaCaptureEngine.closeImageReader()
                 }
             }
         }
@@ -534,9 +566,15 @@ class ViewfinderViewModel(
                 CaptureSessionMode.NIGHT
             }
 
+            CameraMode.PANORAMA -> if (localState.value.panoramaCaptureMode == PanoramaCaptureMode.SPHERICAL_360) {
+                CaptureSessionMode.PANORAMA_360
+            } else {
+                CaptureSessionMode.PANORAMA
+            }
+
             else -> mode.sessionMode
         }
-        if (mode == CameraMode.SLOW_MOTION || mode == CameraMode.NIGHT) {
+        if (mode == CameraMode.SLOW_MOTION || mode == CameraMode.NIGHT || mode == CameraMode.PANORAMA) {
             localState.update { it.copy(isLutPanelExpanded = false) }
         }
         viewModelScope.launch {
@@ -571,6 +609,22 @@ class ViewfinderViewModel(
 
     fun onCancelMultiFrameCapture() {
         multiFrameCaptureEngine.cancelActiveCapture()
+    }
+
+    fun onSelectPanoramaCaptureMode(mode: PanoramaCaptureMode) {
+        if (uiState.value.isAnyCaptureBusy) return
+        localState.update { it.copy(panoramaCaptureMode = mode) }
+        val targetSessionMode = if (mode == PanoramaCaptureMode.SPHERICAL_360) {
+            CaptureSessionMode.PANORAMA_360
+        } else {
+            CaptureSessionMode.PANORAMA
+        }
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                cameraController.setSessionMode(targetSessionMode)
+                reconcileGlPipelineLocked(overrideMode = targetSessionMode)
+            }
+        }
     }
 
     fun onSelectHyperlapseSpeed(speed: HyperlapseSpeed) {
@@ -739,6 +793,15 @@ class ViewfinderViewModel(
         if (!state.isStreaming) return
 
         when {
+            state.isPanoramaMode -> {
+                if (state.isPanoramaStitching) return
+                if (state.isPanoramaSweeping) {
+                    finishAndStitchPanorama()
+                } else {
+                    startPanoramaSweep(deviceClockwiseDegrees)
+                }
+            }
+
             state.isNightMode -> {
                 if (state.multiFrameProgress is MultiFrameCaptureProgress.Capturing) {
                     multiFrameCaptureEngine.cancelActiveCapture()
@@ -873,6 +936,8 @@ class ViewfinderViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        abortPanoramaSweepInternal()
+        panoramaCaptureEngine.detach()
         multiFrameCaptureEngine.detach()
         videoCaptureEngine.setExternalSurfaceRouter(null)
         captureEngine.setPhotoPostProcessor(null)
@@ -884,6 +949,129 @@ class ViewfinderViewModel(
         cameraController.close()
     }
 
+    private fun startPanoramaSweep(deviceClockwiseDegrees: Int) {
+        if (!sensorEngine.isGyroscopeAvailable) {
+            showTransientStatus("Gyroscope required for Panorama")
+            return
+        }
+        val streaming = cameraController.sessionState.value as? CameraSessionState.Streaming ?: return
+        val mode = localState.value.panoramaCaptureMode
+        val (fxNorm, fyNorm) = streaming.activeLens.opticalIntrinsics.effectiveFocalNorm(streaming.zoomRatio)
+        val rawFovX = PanoramaMotionTracker.computeFovDegrees(fxNorm)
+        val rawFovY = PanoramaMotionTracker.computeFovDegrees(fyNorm)
+        val isPortraitSensor = ((streaming.sensorOrientation % 360) + 360) % 360 in listOf(90, 270)
+        val hFov = if (isPortraitSensor) rawFovY else rawFovX
+        val vFov = if (isPortraitSensor) rawFovX else rawFovY
+        activePanoramaFov = hFov to vFov
+        activePanoramaDeviceDegrees = deviceClockwiseDegrees
+
+        panoramaCaptureEngine.beginSession()
+        val initialSnap = panoramaMotionTracker.start(
+            maxSweepDegrees = mode.maxSweepDegrees,
+            horizontalFovDegrees = hFov,
+            startTimestampNs = SystemClock.elapsedRealtimeNanos(),
+        )
+        localState.update { it.copy(panoramaTracking = initialSnap) }
+
+        panoramaSweepJob?.cancel()
+        panoramaSweepJob = viewModelScope.launch {
+            var captureInFlight = false
+            while (panoramaCaptureEngine.isSweeping.value) {
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                val snap = panoramaMotionTracker.updateFromGyroAt(nowNs)
+                localState.update { it.copy(panoramaTracking = snap) }
+
+                if (snap.shouldCaptureKeyFrame && !captureInFlight) {
+                    captureInFlight = true
+                    panoramaCaptureEngine.captureKeyFrame(
+                        yawDegrees = snap.yawDegrees,
+                        pitchDegrees = snap.pitchOffsetDegrees,
+                        rollDegrees = snap.rollOffsetDegrees,
+                    ).onSuccess {
+                        panoramaMotionTracker.markKeyFrameCaptured(snap.sweepDegrees)
+                        localState.update { it.copy(panoramaTracking = panoramaMotionTracker.currentSnapshot()) }
+                    }
+                    captureInFlight = false
+                }
+
+                if (panoramaMotionTracker.currentSnapshot().isSweepComplete) {
+                    finishAndStitchPanorama()
+                    break
+                }
+                delay(PANORAMA_POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun finishAndStitchPanorama() {
+        panoramaSweepJob?.cancel()
+        panoramaSweepJob = null
+        panoramaMotionTracker.stop()
+        localState.update { it.copy(panoramaTracking = PanoramaTrackingSnapshot()) }
+
+        val mode = localState.value.panoramaCaptureMode
+        val (hFov, vFov) = activePanoramaFov
+        val sequence = panoramaCaptureEngine.finishSession(
+            mode = mode,
+            horizontalFovDegrees = hFov,
+            verticalFovDegrees = vFov,
+            deviceClockwiseDegrees = activePanoramaDeviceDegrees,
+        )
+        if (sequence == null || sequence.frames.size < 2) {
+            showTransientStatus("Pan slowly to capture at least 2 frames")
+            return
+        }
+
+        panoramaStitchJob?.cancel()
+        panoramaStitchJob = viewModelScope.launch {
+            localState.update {
+                it.copy(panoramaStitchStage = "Stitching panorama", panoramaStitchProgress = 0.05f)
+            }
+            panoramaExportProcessor.stitchAndSave(
+                sequence = sequence,
+                onProgress = { stage, fraction ->
+                    localState.update {
+                        it.copy(panoramaStitchStage = stage, panoramaStitchProgress = fraction)
+                    }
+                },
+            ).onSuccess { saved ->
+                localState.update {
+                    it.copy(
+                        latestStackedPhotoUri = saved.uri,
+                        latestStackedPhotoTimestamp = saved.timestampMillis,
+                        panoramaStitchStage = null,
+                        panoramaStitchProgress = 0f,
+                    )
+                }
+                val label = if (mode == PanoramaCaptureMode.SPHERICAL_360) {
+                    "Saved 360° Panorama"
+                } else {
+                    "Saved Panorama"
+                }
+                showTransientStatus(label)
+            }.onFailure { error ->
+                localState.update {
+                    it.copy(panoramaStitchStage = null, panoramaStitchProgress = 0f)
+                }
+                showTransientStatus(error.message ?: "Panorama stitching failed")
+            }
+        }
+    }
+
+    private fun abortPanoramaSweepInternal() {
+        panoramaSweepJob?.cancel()
+        panoramaSweepJob = null
+        panoramaMotionTracker.stop()
+        panoramaCaptureEngine.abortSession()
+        localState.update {
+            it.copy(
+                panoramaTracking = PanoramaTrackingSnapshot(),
+                panoramaStitchStage = null,
+                panoramaStitchProgress = 0f,
+            )
+        }
+    }
+
     private fun startCameraPipeline() {
         viewModelScope.launch {
             pipelineMutex.withLock {
@@ -891,6 +1079,7 @@ class ViewfinderViewModel(
                     cameraController.loadInventory()
                     captureEngine.attach()
                     multiFrameCaptureEngine.attach()
+                    panoramaCaptureEngine.attach()
                     captureEngine.setPhotoPostProcessor(photoPostProcessor)
                     reconcileGlPipelineLocked(reattachDirectWhenInactive = true)
                     cameraController.openCamera()
@@ -945,9 +1134,12 @@ class ViewfinderViewModel(
         }
 
         val needsNightGyroPrior = mode == CaptureSessionMode.NIGHT && hasGyro
+        val needsPanoramaGyro = (mode == CaptureSessionMode.PANORAMA || mode == CaptureSessionMode.PANORAMA_360) && hasGyro
         val lutAllowed = mode != CaptureSessionMode.SLOW_MOTION &&
             mode != CaptureSessionMode.NIGHT &&
-            mode != CaptureSessionMode.ASTRO
+            mode != CaptureSessionMode.ASTRO &&
+            mode != CaptureSessionMode.PANORAMA &&
+            mode != CaptureSessionMode.PANORAMA_360
         val lutFilter = localState.value.activeLutFilter
         val lutActive = lutAllowed && lutFilter.isActive
 
@@ -956,7 +1148,7 @@ class ViewfinderViewModel(
         val swPortraitBokehActive = mode == CaptureSessionMode.PORTRAIT_VIDEO ||
             (mode == CaptureSessionMode.PORTRAIT_PHOTO && portraitBackend == PortraitBackend.GL_BOKEH_FALLBACK)
 
-        if (superSteadyActive || hyperlapseStabActive || needsNightGyroPrior) {
+        if (superSteadyActive || hyperlapseStabActive || needsNightGyroPrior || needsPanoramaGyro) {
             val sensorOrientation = streaming?.sensorOrientation ?: ui.sensorOrientation
             val isFrontFacing = (streaming?.logicalCamera?.facing ?: ui.activeFacing) == LensFacing.FRONT
             val started = sensorEngine.start(
@@ -991,6 +1183,8 @@ class ViewfinderViewModel(
         val needsGlPipeline = mode != CaptureSessionMode.SLOW_MOTION &&
             mode != CaptureSessionMode.NIGHT &&
             mode != CaptureSessionMode.ASTRO &&
+            mode != CaptureSessionMode.PANORAMA &&
+            mode != CaptureSessionMode.PANORAMA_360 &&
             (glStabilizationActive || lutActive || swPortraitBokehActive)
 
         if (needsGlPipeline) {
@@ -1092,5 +1286,6 @@ class ViewfinderViewModel(
     companion object {
         private const val FOCUS_INDICATOR_DURATION_MS = 1_500L
         private const val STATUS_BANNER_DURATION_MS = 3_000L
+        private const val PANORAMA_POLL_INTERVAL_MS = 33L
     }
 }

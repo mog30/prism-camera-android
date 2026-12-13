@@ -73,7 +73,9 @@ object ProRequestResolver {
         if (
             mode == CaptureSessionMode.PORTRAIT_PHOTO ||
             mode == CaptureSessionMode.NIGHT ||
-            mode == CaptureSessionMode.ASTRO
+            mode == CaptureSessionMode.ASTRO ||
+            mode == CaptureSessionMode.PANORAMA ||
+            mode == CaptureSessionMode.PANORAMA_360
         ) {
             return ResolvedCaptureParams(
                 previewSensorPixelMode = SensorPixelMode.DEFAULT,

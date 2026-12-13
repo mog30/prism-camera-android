@@ -85,7 +85,9 @@ class AutoPhotoCaptureEngine(
             sessionMode == CaptureSessionMode.PORTRAIT_VIDEO ||
             sessionMode == CaptureSessionMode.NIGHT ||
             sessionMode == CaptureSessionMode.ASTRO ||
-            sessionMode == CaptureSessionMode.HYPERLAPSE
+            sessionMode == CaptureSessionMode.HYPERLAPSE ||
+            sessionMode == CaptureSessionMode.PANORAMA ||
+            sessionMode == CaptureSessionMode.PANORAMA_360
         ) {
             closeImageReaderLocked()
             return@SessionSurfaceProvider emptyList()

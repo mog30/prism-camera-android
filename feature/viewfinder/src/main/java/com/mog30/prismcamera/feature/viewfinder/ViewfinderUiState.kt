@@ -12,6 +12,7 @@ import com.mog30.prismcamera.core.camera.capability.PortraitCapabilityResolver
 import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureProgress
+import com.mog30.prismcamera.core.camera.capture.PanoramaCaptureMode
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.FlashMode
@@ -20,6 +21,7 @@ import com.mog30.prismcamera.core.gl.lut.BuiltInLutLibrary
 import com.mog30.prismcamera.core.gl.lut.LutFilterSpec
 import com.mog30.prismcamera.core.gl.lut.LutPreset
 import com.mog30.prismcamera.core.processing.astro.AstroStackMode
+import com.mog30.prismcamera.core.sensors.panorama.PanoramaTrackingSnapshot
 
 enum class CameraMode(
     val label: String,
@@ -28,6 +30,7 @@ enum class CameraMode(
     PHOTO("Photo", CaptureSessionMode.AUTO_PHOTO),
     PORTRAIT("Portrait", CaptureSessionMode.PORTRAIT_PHOTO),
     NIGHT("Night", CaptureSessionMode.NIGHT),
+    PANORAMA("Panorama", CaptureSessionMode.PANORAMA),
     PRO_PHOTO("Pro", CaptureSessionMode.PRO_PHOTO),
     PRO_VIDEO("Pro Video", CaptureSessionMode.PRO_VIDEO),
     HYPERLAPSE("Hyperlapse", CaptureSessionMode.HYPERLAPSE),
@@ -63,6 +66,10 @@ data class ViewfinderUiState(
     val supportsAstroRawDng: Boolean = false,
     val saveAstroRawDng: Boolean = false,
     val multiFrameProgress: MultiFrameCaptureProgress = MultiFrameCaptureProgress.Idle,
+    val panoramaCaptureMode: PanoramaCaptureMode = PanoramaCaptureMode.STANDARD,
+    val panoramaTracking: PanoramaTrackingSnapshot = PanoramaTrackingSnapshot(),
+    val panoramaStitchStage: String? = null,
+    val panoramaStitchProgress: Float = 0f,
     val hyperlapseSettings: HyperlapseSettings = HyperlapseSettings.DEFAULT,
     val isGyroscopeAvailable: Boolean = false,
     val activeLutFilter: LutFilterSpec = LutFilterSpec.NONE,
@@ -106,6 +113,9 @@ data class ViewfinderUiState(
     val isNightMode: Boolean
         get() = selectedMode == CameraMode.NIGHT
 
+    val isPanoramaMode: Boolean
+        get() = selectedMode == CameraMode.PANORAMA
+
     val isHyperlapseMode: Boolean
         get() = selectedMode == CameraMode.HYPERLAPSE
 
@@ -119,7 +129,9 @@ data class ViewfinderUiState(
             (selectedMode == CameraMode.PORTRAIT && isPortraitVideo)
 
     val isLutAvailable: Boolean
-        get() = selectedMode != CameraMode.SLOW_MOTION && selectedMode != CameraMode.NIGHT
+        get() = selectedMode != CameraMode.SLOW_MOTION &&
+            selectedMode != CameraMode.NIGHT &&
+            selectedMode != CameraMode.PANORAMA
 
     val isRecordingVideo: Boolean
         get() = recordingState is VideoRecordingState.Recording
@@ -131,6 +143,12 @@ data class ViewfinderUiState(
         get() = multiFrameProgress is MultiFrameCaptureProgress.Capturing ||
             multiFrameProgress is MultiFrameCaptureProgress.Processing
 
+    val isPanoramaSweeping: Boolean
+        get() = panoramaTracking.isActive
+
+    val isPanoramaStitching: Boolean
+        get() = panoramaStitchStage != null
+
     val isAnyCaptureBusy: Boolean
-        get() = isRecordingBusy || isCapturing || isMultiFrameBusy
+        get() = isRecordingBusy || isCapturing || isMultiFrameBusy || isPanoramaSweeping || isPanoramaStitching
 }

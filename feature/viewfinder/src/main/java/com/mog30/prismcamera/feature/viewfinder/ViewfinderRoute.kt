@@ -46,6 +46,7 @@ import com.mog30.prismcamera.core.camera.capability.PortraitBackend
 import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
 import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
 import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureProgress
+import com.mog30.prismcamera.core.camera.capture.PanoramaCaptureMode
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.gl.lut.LutPresetId
 import com.mog30.prismcamera.core.processing.astro.AstroStackMode
@@ -59,6 +60,9 @@ import com.mog30.prismcamera.feature.viewfinder.components.LensSwitcherBar
 import com.mog30.prismcamera.feature.viewfinder.components.LutFilterPanel
 import com.mog30.prismcamera.feature.viewfinder.components.MultiFrameCaptureProgressPill
 import com.mog30.prismcamera.feature.viewfinder.components.NightAndAstroControlsPanel
+import com.mog30.prismcamera.feature.viewfinder.components.PanoramaControlsPanel
+import com.mog30.prismcamera.feature.viewfinder.components.PanoramaGuideOverlay
+import com.mog30.prismcamera.feature.viewfinder.components.PanoramaStitchProgressPill
 import com.mog30.prismcamera.feature.viewfinder.components.PortraitControlsPanel
 import com.mog30.prismcamera.feature.viewfinder.components.RecordingTimerPill
 import com.mog30.prismcamera.feature.viewfinder.components.ShutterControlRow
@@ -178,6 +182,7 @@ fun ViewfinderRoute(
         onToggleAstroRawDng = viewModel::onToggleAstroRawDng,
         onSelectHyperlapseSpeed = viewModel::onSelectHyperlapseSpeed,
         onToggleHyperlapseStabilization = viewModel::onToggleHyperlapseStabilization,
+        onSelectPanoramaMode = viewModel::onSelectPanoramaCaptureMode,
         onSelectMode = viewModel::onSelectMode,
         onSelectSlowMotionRatio = viewModel::onSelectSlowMotionRatio,
         onSetSlowMotionFpsMode = viewModel::onSetSlowMotionFpsMode,
@@ -219,6 +224,7 @@ private fun ViewfinderScreen(
     onToggleAstroRawDng: () -> Unit,
     onSelectHyperlapseSpeed: (HyperlapseSpeed) -> Unit,
     onToggleHyperlapseStabilization: () -> Unit,
+    onSelectPanoramaMode: (PanoramaCaptureMode) -> Unit,
     onSelectMode: (CameraMode) -> Unit,
     onSelectSlowMotionRatio: (SlowMotionRatio) -> Unit,
     onSetSlowMotionFpsMode: (SlowMotionFpsMode) -> Unit,
@@ -229,15 +235,21 @@ private fun ViewfinderScreen(
     modifier: Modifier = Modifier,
 ) {
     val motionScheme = MaterialTheme.motionScheme
-    val shutterMode = if (uiState.isVideoLikeMode) ShutterButtonMode.VIDEO else ShutterButtonMode.PHOTO
+    val shutterMode = if (uiState.isVideoLikeMode || uiState.isPanoramaMode) {
+        ShutterButtonMode.VIDEO
+    } else {
+        ShutterButtonMode.PHOTO
+    }
     val isShutterActive = when {
         uiState.isVideoLikeMode -> uiState.isRecordingVideo
+        uiState.isPanoramaMode -> uiState.isPanoramaSweeping
         uiState.isNightMode -> uiState.isMultiFrameBusy
         else -> uiState.isCapturing
     }
     val slowMoReady = !uiState.isSlowMotionMode || uiState.resolvedSlowMotion != null
     val shutterEnabled = uiState.isStreaming &&
         slowMoReady &&
+        !uiState.isPanoramaStitching &&
         uiState.multiFrameProgress !is MultiFrameCaptureProgress.Processing &&
         uiState.recordingState !is VideoRecordingState.Preparing &&
         uiState.recordingState !is VideoRecordingState.Finalizing
@@ -247,6 +259,11 @@ private fun ViewfinderScreen(
     val nightOrHyperlapseHudLabel = when {
         uiState.isNightMode && uiState.isAstroSubMode -> "ASTRO"
         uiState.isNightMode -> "NIGHT HDR"
+        uiState.isPanoramaMode -> if (uiState.panoramaCaptureMode == PanoramaCaptureMode.SPHERICAL_360) {
+            "360°"
+        } else {
+            "PANO"
+        }
         uiState.isHyperlapseMode -> "HYPER ${uiState.hyperlapseSettings.speed.label}"
         else -> null
     }
@@ -310,6 +327,10 @@ private fun ViewfinderScreen(
                 indicator = uiState.focusIndicator,
                 modifier = Modifier.fillMaxSize(),
             )
+            PanoramaGuideOverlay(
+                tracking = uiState.panoramaTracking,
+                modifier = Modifier.align(Alignment.Center),
+            )
         }
 
         // Top HUD stack: flash + zoom/ID telemetry + live Pro sensor readout + recording timer.
@@ -346,6 +367,11 @@ private fun ViewfinderScreen(
             MultiFrameCaptureProgressPill(
                 progress = uiState.multiFrameProgress,
                 isAstro = uiState.isAstroSubMode,
+            )
+
+            PanoramaStitchProgressPill(
+                stageLabel = uiState.panoramaStitchStage,
+                progress = uiState.panoramaStitchProgress,
             )
 
             AnimatedVisibility(
@@ -426,6 +452,12 @@ private fun ViewfinderScreen(
                 onSetAstroSubMode = onSetAstroSubMode,
                 onSelectAstroStackMode = onSelectAstroStackMode,
                 onToggleRawDng = onToggleAstroRawDng,
+            )
+
+            PanoramaControlsPanel(
+                visible = uiState.isPanoramaMode && !uiState.isAnyCaptureBusy,
+                captureMode = uiState.panoramaCaptureMode,
+                onSelectMode = onSelectPanoramaMode,
             )
 
             HyperlapseControlsPanel(

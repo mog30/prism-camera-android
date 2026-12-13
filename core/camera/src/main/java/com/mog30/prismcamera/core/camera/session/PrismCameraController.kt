@@ -430,7 +430,9 @@ class PrismCameraController(
                     (previousMode == CaptureSessionMode.PORTRAIT_VIDEO) != (mode == CaptureSessionMode.PORTRAIT_VIDEO) ||
                     (previousMode == CaptureSessionMode.NIGHT) != (mode == CaptureSessionMode.NIGHT) ||
                     (previousMode == CaptureSessionMode.ASTRO) != (mode == CaptureSessionMode.ASTRO) ||
-                    (previousMode == CaptureSessionMode.HYPERLAPSE) != (mode == CaptureSessionMode.HYPERLAPSE)
+                    (previousMode == CaptureSessionMode.HYPERLAPSE) != (mode == CaptureSessionMode.HYPERLAPSE) ||
+                    (previousMode == CaptureSessionMode.PANORAMA) != (mode == CaptureSessionMode.PANORAMA) ||
+                    (previousMode == CaptureSessionMode.PANORAMA_360) != (mode == CaptureSessionMode.PANORAMA_360)
             val customPhotoResolutionActive = currentProSettings.photoResolution != null ||
                 currentProSettings.isHighResEnabled
 
@@ -566,6 +568,8 @@ class PrismCameraController(
                 CaptureSessionMode.NIGHT,
                 CaptureSessionMode.ASTRO,
                 CaptureSessionMode.HYPERLAPSE,
+                CaptureSessionMode.PANORAMA,
+                CaptureSessionMode.PANORAMA_360,
                 -> false
             }
 
