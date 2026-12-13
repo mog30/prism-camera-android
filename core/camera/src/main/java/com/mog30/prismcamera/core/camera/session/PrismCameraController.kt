@@ -7,11 +7,14 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraExtensionCharacteristics
+import android.hardware.camera2.CameraExtensionSession
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ExtensionSessionConfiguration
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
@@ -25,6 +28,9 @@ import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.PortraitBackend
+import com.mog30.prismcamera.core.camera.capability.PortraitCapabilityResolver
+import com.mog30.prismcamera.core.camera.capability.ResolvedPortraitConfig
 import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.SizeSelector
@@ -37,11 +43,14 @@ import com.mog30.prismcamera.core.camera.request.ColorTemperatureConverter
 import com.mog30.prismcamera.core.camera.request.FlashMode
 import com.mog30.prismcamera.core.camera.request.LiveCameraTelemetry
 import com.mog30.prismcamera.core.camera.request.MeteringRegionCalculator
+import com.mog30.prismcamera.core.camera.request.PortraitFocusMapper
+import com.mog30.prismcamera.core.camera.request.PortraitFocusMask
 import com.mog30.prismcamera.core.camera.request.PreviewRequestConfig
 import com.mog30.prismcamera.core.camera.request.PreviewRequestFactory
 import com.mog30.prismcamera.core.camera.request.ProCameraSettings
 import com.mog30.prismcamera.core.camera.request.ProRequestResolver
 import com.mog30.prismcamera.core.camera.request.ResolvedCaptureParams
+import com.mog30.prismcamera.core.camera.request.SensorRect
 import com.mog30.prismcamera.core.camera.request.WbChannelGains
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -81,7 +90,8 @@ fun interface SessionSurfaceProvider {
 
 data class ActiveSessionSnapshot(
     val device: CameraDevice,
-    val session: CameraCaptureSession,
+    val session: CameraCaptureSession?,
+    val extensionSession: CameraExtensionSession? = null,
     val previewSurface: Surface,
     val characteristics: CameraCharacteristics,
     val logicalCamera: LogicalCameraInfo,
@@ -94,7 +104,11 @@ data class ActiveSessionSnapshot(
     val resolvedPro: ResolvedCaptureParams,
     val slowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT,
     val resolvedSlowMotion: ResolvedSlowMotionConfig? = null,
-)
+    val portraitConfig: ResolvedPortraitConfig? = null,
+) {
+    val isExtensionSession: Boolean
+        get() = extensionSession != null
+}
 
 /**
  * Isolated Camera2 controller owning the CameraDevice, CameraCaptureSession, repeating preview /
@@ -128,6 +142,16 @@ class PrismCameraController(
     private val _isSuperSteadyEnabled = MutableStateFlow(false)
     val isSuperSteadyEnabled: StateFlow<Boolean> = _isSuperSteadyEnabled.asStateFlow()
 
+    private val _portraitBokehStrength =
+        MutableStateFlow(PortraitCapabilityResolver.DEFAULT_BOKEH_STRENGTH)
+    val portraitBokehStrength: StateFlow<Float> = _portraitBokehStrength.asStateFlow()
+
+    private val _activePortraitBackend = MutableStateFlow<PortraitBackend?>(null)
+    val activePortraitBackend: StateFlow<PortraitBackend?> = _activePortraitBackend.asStateFlow()
+
+    private val _portraitFocusMask = MutableStateFlow(PortraitFocusMask.DEFAULT)
+    val portraitFocusMask: StateFlow<PortraitFocusMask> = _portraitFocusMask.asStateFlow()
+
     val frameTimingStore = FrameTimingStore()
 
     private val _liveTelemetry = MutableStateFlow(LiveCameraTelemetry())
@@ -140,6 +164,7 @@ class PrismCameraController(
     private var isOpenRequested = false
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var extensionSession: CameraExtensionSession? = null
     private var activeLogicalCamera: LogicalCameraInfo? = null
     private var activeLens: PhysicalLensInfo? = null
     private var activeCharacteristics: CameraCharacteristics? = null
@@ -150,6 +175,9 @@ class PrismCameraController(
     private var currentProSettings: ProCameraSettings = ProCameraSettings.AUTO
     private var currentSlowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT
     private var currentSuperSteadyEnabled: Boolean = false
+    private var currentPortraitBokehStrength: Float = PortraitCapabilityResolver.DEFAULT_BOKEH_STRENGTH
+    private var manualPortraitTapUntilUptimeMs: Long = 0L
+    private val extensionFailedCameraIds = HashSet<String>()
     private var latestTelemetry: LiveCameraTelemetry = LiveCameraTelemetry()
     private var lastTelemetryEmitUptimeMs: Long = 0L
     private var pinnedPhysicalCameraId: String? = null
@@ -204,12 +232,27 @@ class PrismCameraController(
         activeLens: PhysicalLensInfo,
         mode: CaptureSessionMode,
         slowMotionSettings: SlowMotionSettings = _slowMotionSettings.value,
+        useSurfaceTexturePreview: Boolean = false,
     ): CameraSize {
         if (mode == CaptureSessionMode.SLOW_MOTION) {
             val hsCaps = HighSpeedFilter.effectiveCapabilities(logicalCamera, activeLens)
             HighSpeedFilter.resolveConfig(slowMotionSettings, hsCaps)?.size?.let { return it }
         }
-        val aspectRatio = if (mode == CaptureSessionMode.PRO_VIDEO || mode == CaptureSessionMode.SLOW_MOTION) {
+        if (mode == CaptureSessionMode.PORTRAIT_PHOTO) {
+            val portraitResolved = PortraitCapabilityResolver.resolve(
+                mode = mode,
+                capabilities = logicalCamera.portraitCapabilities,
+                bokehStrength = _portraitBokehStrength.value,
+                targetAspectRatio = 4f / 3f,
+                useSurfaceTexturePreview = useSurfaceTexturePreview,
+            )
+            portraitResolved.previewSize?.let { return it }
+        }
+        val aspectRatio = if (
+            mode == CaptureSessionMode.PRO_VIDEO ||
+            mode == CaptureSessionMode.SLOW_MOTION ||
+            mode == CaptureSessionMode.PORTRAIT_VIDEO
+        ) {
             16f / 9f
         } else {
             4f / 3f
@@ -326,13 +369,22 @@ class PrismCameraController(
             currentSessionMode = mode
             _sessionMode.value = mode
 
-            if (mode != CaptureSessionMode.PRO_VIDEO && mode != CaptureSessionMode.SLOW_MOTION) {
+            if (
+                mode != CaptureSessionMode.PRO_VIDEO &&
+                mode != CaptureSessionMode.SLOW_MOTION &&
+                mode != CaptureSessionMode.PORTRAIT_VIDEO
+            ) {
                 isVideoRecordingActive = false
                 recordingTargetSurfaces = emptyList()
             }
             if (mode != CaptureSessionMode.PRO_VIDEO && currentSuperSteadyEnabled) {
                 currentSuperSteadyEnabled = false
                 _isSuperSteadyEnabled.value = false
+            }
+            if (mode != CaptureSessionMode.PORTRAIT_PHOTO && mode != CaptureSessionMode.PORTRAIT_VIDEO) {
+                _activePortraitBackend.value = null
+                _portraitFocusMask.value = PortraitFocusMask.DEFAULT
+                manualPortraitTapUntilUptimeMs = 0L
             }
 
             val logical = activeLogicalCamera
@@ -361,11 +413,13 @@ class PrismCameraController(
 
             val topologyChanged =
                 (previousMode == CaptureSessionMode.PRO_VIDEO) != (mode == CaptureSessionMode.PRO_VIDEO) ||
-                    (previousMode == CaptureSessionMode.SLOW_MOTION) != (mode == CaptureSessionMode.SLOW_MOTION)
+                    (previousMode == CaptureSessionMode.SLOW_MOTION) != (mode == CaptureSessionMode.SLOW_MOTION) ||
+                    (previousMode == CaptureSessionMode.PORTRAIT_PHOTO) != (mode == CaptureSessionMode.PORTRAIT_PHOTO) ||
+                    (previousMode == CaptureSessionMode.PORTRAIT_VIDEO) != (mode == CaptureSessionMode.PORTRAIT_VIDEO)
             val customPhotoResolutionActive = currentProSettings.photoResolution != null ||
                 currentProSettings.isHighResEnabled
 
-            if (topologyChanged || customPhotoResolutionActive || captureSession == null) {
+            if (topologyChanged || customPhotoResolutionActive || (captureSession == null && extensionSession == null)) {
                 configureCaptureSessionLocked(generation)
             } else {
                 updateRepeatingPreviewRequestLocked(generation)
@@ -490,7 +544,11 @@ class PrismCameraController(
             val needsReconfigure = highResChanged || when (currentSessionMode) {
                 CaptureSessionMode.PRO_PHOTO -> previous.photoResolution != updated.photoResolution
                 CaptureSessionMode.PRO_VIDEO -> previous.videoResolution != updated.videoResolution
-                CaptureSessionMode.AUTO_PHOTO, CaptureSessionMode.SLOW_MOTION -> false
+                CaptureSessionMode.AUTO_PHOTO,
+                CaptureSessionMode.SLOW_MOTION,
+                CaptureSessionMode.PORTRAIT_PHOTO,
+                CaptureSessionMode.PORTRAIT_VIDEO,
+                -> false
             }
 
             if (needsReconfigure) {
@@ -512,7 +570,28 @@ class PrismCameraController(
             if (currentSuperSteadyEnabled == effective) return@execute
             currentSuperSteadyEnabled = effective
             _isSuperSteadyEnabled.value = effective
-            if (isOpenRequested && cameraDevice != null && captureSession != null) {
+            if (isOpenRequested && cameraDevice != null && (captureSession != null || extensionSession != null)) {
+                updateRepeatingPreviewRequestLocked(sessionGeneration.get())
+            }
+        }
+    }
+
+    /**
+     * Sets portrait bokeh blur strength in `[0f..1f]`. When an active [CameraExtensionSession]
+     * supports [CaptureRequest.EXTENSION_STRENGTH], updates the live repeating request immediately.
+     */
+    fun setPortraitBokehStrength(strength: Float) {
+        cameraThread.executor.execute {
+            val clamped = strength.coerceIn(0f, 1f)
+            if (currentPortraitBokehStrength == clamped) return@execute
+            currentPortraitBokehStrength = clamped
+            _portraitBokehStrength.value = clamped
+            if (
+                isOpenRequested &&
+                cameraDevice != null &&
+                extensionSession != null &&
+                activeLogicalCamera?.portraitCapabilities?.supportsExtensionStrength == true
+            ) {
                 updateRepeatingPreviewRequestLocked(sessionGeneration.get())
             }
         }
@@ -736,7 +815,7 @@ class PrismCameraController(
             val clamped = zoomRatio.coerceIn(logical.zoomRatioRange.start, logical.zoomRatioRange.endInclusive)
             if (clamped == currentZoomRatio) return@execute
             currentZoomRatio = clamped
-            if (captureSession != null && cameraDevice != null) {
+            if ((captureSession != null || extensionSession != null) && cameraDevice != null) {
                 updateRepeatingPreviewRequestLocked(sessionGeneration.get())
             }
         }
@@ -750,7 +829,7 @@ class PrismCameraController(
             if (currentFlashMode == mode) return@execute
             currentFlashMode = mode
             _flashMode.value = mode
-            if (captureSession != null && cameraDevice != null) {
+            if ((captureSession != null || extensionSession != null) && cameraDevice != null) {
                 updateRepeatingPreviewRequestLocked(sessionGeneration.get())
             }
         }
@@ -764,11 +843,17 @@ class PrismCameraController(
         cameraThread.executor.execute {
             val generation = sessionGeneration.get()
             val device = cameraDevice ?: return@execute
-            val session = captureSession ?: return@execute
+            val session = captureSession
+            val extSession = extensionSession
+            if (session == null && extSession == null) return@execute
             val surface = previewSurface?.takeIf(Surface::isValid) ?: return@execute
             val chars = activeCharacteristics ?: return@execute
             val logical = activeLogicalCamera ?: return@execute
             val lens = activeLens ?: return@execute
+
+            if (extSession != null && !logical.portraitCapabilities.supportsTapFocusInExtension) {
+                return@execute
+            }
 
             val resolved = resolveCurrentProParamsLocked(logical, lens)
             if (resolved.useManualFocus) return@execute
@@ -800,41 +885,63 @@ class PrismCameraController(
             cancelScheduledFocusResetLocked()
             activeMeteringRect = meteringRect
             useSingleShotAf = true
+            if (
+                currentSessionMode == CaptureSessionMode.PORTRAIT_PHOTO ||
+                currentSessionMode == CaptureSessionMode.PORTRAIT_VIDEO
+            ) {
+                _portraitFocusMask.value = PortraitFocusMapper.fromTapPoint(normalizedX, normalizedY)
+                manualPortraitTapUntilUptimeMs = SystemClock.elapsedRealtime() + TAP_TO_FOCUS_RESET_DELAY_MS
+            }
 
             updateRepeatingPreviewRequestLocked(generation)
 
             runCatching {
-                val targets = buildRepeatingTargetsLocked(surface)
-                val triggerBuilder = previewRequestFactory.createPreviewRequestBuilder(
-                    cameraDevice = device,
-                    characteristics = chars,
-                    targets = targets,
-                    config = PreviewRequestConfig(
-                        zoomRatio = currentZoomRatio,
-                        flashMode = currentFlashMode,
-                        meteringRectangle = meteringRect,
-                        useSingleShotAf = true,
-                        resolvedPro = resolved,
-                    ),
-                )
-                triggerBuilder.set(
-                    CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_START,
-                )
-                val builtTrigger = triggerBuilder.build()
-                if (session is CameraConstrainedHighSpeedCaptureSession) {
-                    val burst = session.createHighSpeedRequestList(builtTrigger)
-                    session.captureBurstRequests(
-                        burst,
-                        cameraThread.executor,
-                        createRepeatingCaptureCallback(generation),
+                if (extSession != null) {
+                    val triggerBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                    triggerBuilder.addTarget(surface)
+                    triggerBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+                    triggerBuilder.set(
+                        CaptureRequest.CONTROL_AF_TRIGGER,
+                        CameraMetadata.CONTROL_AF_TRIGGER_START,
                     )
-                } else {
-                    session.captureSingleRequest(
-                        builtTrigger,
+                    extSession.capture(
+                        triggerBuilder.build(),
                         cameraThread.executor,
-                        createRepeatingCaptureCallback(generation),
+                        createExtensionRepeatingCallback(generation),
                     )
+                } else if (session != null) {
+                    val targets = buildRepeatingTargetsLocked(surface)
+                    val triggerBuilder = previewRequestFactory.createPreviewRequestBuilder(
+                        cameraDevice = device,
+                        characteristics = chars,
+                        targets = targets,
+                        config = PreviewRequestConfig(
+                            zoomRatio = currentZoomRatio,
+                            flashMode = currentFlashMode,
+                            meteringRectangle = meteringRect,
+                            useSingleShotAf = true,
+                            resolvedPro = resolved,
+                        ),
+                    )
+                    triggerBuilder.set(
+                        CaptureRequest.CONTROL_AF_TRIGGER,
+                        CameraMetadata.CONTROL_AF_TRIGGER_START,
+                    )
+                    val builtTrigger = triggerBuilder.build()
+                    if (session is CameraConstrainedHighSpeedCaptureSession) {
+                        val burst = session.createHighSpeedRequestList(builtTrigger)
+                        session.captureBurstRequests(
+                            burst,
+                            cameraThread.executor,
+                            createRepeatingCaptureCallback(generation),
+                        )
+                    } else {
+                        session.captureSingleRequest(
+                            builtTrigger,
+                            cameraThread.executor,
+                            createRepeatingCaptureCallback(generation),
+                        )
+                    }
                 }
             }
 
@@ -866,11 +973,19 @@ class PrismCameraController(
         cameraThread.executor.execute {
             val device = cameraDevice
             val session = captureSession
+            val extSession = extensionSession
             val surface = previewSurface?.takeIf(Surface::isValid)
             val chars = activeCharacteristics
             val logical = activeLogicalCamera
             val lens = activeLens
-            if (device == null || session == null || surface == null || chars == null || logical == null || lens == null) {
+            if (
+                device == null ||
+                (session == null && extSession == null) ||
+                surface == null ||
+                chars == null ||
+                logical == null ||
+                lens == null
+            ) {
                 block(null)
                 return@execute
             }
@@ -878,6 +993,7 @@ class PrismCameraController(
                 ActiveSessionSnapshot(
                     device = device,
                     session = session,
+                    extensionSession = extSession,
                     previewSurface = surface,
                     characteristics = chars,
                     logicalCamera = logical,
@@ -890,6 +1006,7 @@ class PrismCameraController(
                     resolvedPro = resolveCurrentProParamsLocked(logical, lens),
                     slowMotionSettings = currentSlowMotionSettings,
                     resolvedSlowMotion = resolveSlowMotionConfigLocked(logical, lens),
+                    portraitConfig = resolvePortraitConfigLocked(logical),
                 ),
             )
         }
@@ -1076,6 +1193,7 @@ class PrismCameraController(
             if (generation != sessionGeneration.get()) return
             cameraDevice = null
             captureSession = null
+            extensionSession = null
             _sessionState.value = CameraSessionState.Closed
         }
 
@@ -1084,6 +1202,7 @@ class PrismCameraController(
             if (generation != sessionGeneration.get()) return
             cameraDevice = null
             captureSession = null
+            extensionSession = null
             _sessionState.value = CameraSessionState.Error(
                 reason = error.toDeviceErrorReason(),
                 message = "CameraDevice ${logicalCamera.cameraId} error code: $error",
@@ -1104,6 +1223,10 @@ class PrismCameraController(
         val resolvedSlowMo = resolveSlowMotionConfigLocked(logical, lens)
         val useHighSpeedSession =
             currentSessionMode == CaptureSessionMode.SLOW_MOTION && resolvedSlowMo != null
+        val resolvedPortrait = resolvePortraitConfigLocked(logical)
+        _activePortraitBackend.value = resolvedPortrait?.backend
+        val useHardwareExtensionBokeh =
+            resolvedPortrait?.backend == PortraitBackend.HARDWARE_EXTENSION_BOKEH
         val resolvedPro = resolveCurrentProParamsLocked(logical, lens)
 
         val providedSpecs = if (useHighSpeedSession) {
@@ -1120,6 +1243,55 @@ class PrismCameraController(
                     )
                 }
                 .filter { it.surface.isValid }
+        }
+
+        if (useHardwareExtensionBokeh) {
+            val stillSpec = providedSpecs.firstOrNull { it.surface !== surface }
+            val extOutputs = buildList {
+                add(OutputConfiguration(surface))
+                if (stillSpec != null) {
+                    add(OutputConfiguration(stillSpec.surface))
+                }
+            }
+            val extCallback = object : CameraExtensionSession.StateCallback() {
+                override fun onConfigured(session: CameraExtensionSession) {
+                    if (generation != sessionGeneration.get() || !isOpenRequested || cameraDevice !== device) {
+                        runCatching { session.close() }
+                        completePendingSessionCallbacksLocked(success = false)
+                        return
+                    }
+                    extensionSession = session
+                    updateExtensionRepeatingRequestLocked(generation)
+                    completePendingSessionCallbacksLocked(success = true)
+                }
+
+                override fun onConfigureFailed(session: CameraExtensionSession) {
+                    runCatching { session.close() }
+                    if (generation != sessionGeneration.get()) return
+                    extensionSession = null
+                    extensionFailedCameraIds += device.id
+                    configureCaptureSessionLocked(generation)
+                }
+            }
+            val extConfig = ExtensionSessionConfiguration(
+                CameraExtensionCharacteristics.EXTENSION_BOKEH,
+                extOutputs,
+                cameraThread.executor,
+                extCallback,
+            )
+            try {
+                device.createExtensionSession(extConfig)
+            } catch (_: CameraAccessException) {
+                extensionFailedCameraIds += device.id
+                configureCaptureSessionLocked(generation)
+            } catch (_: IllegalArgumentException) {
+                extensionFailedCameraIds += device.id
+                configureCaptureSessionLocked(generation)
+            } catch (_: IllegalStateException) {
+                extensionFailedCameraIds += device.id
+                configureCaptureSessionLocked(generation)
+            }
+            return
         }
         val extraSpecs = if (useHighSpeedSession) {
             emptyList()
@@ -1313,6 +1485,10 @@ class PrismCameraController(
 
     private fun updateRepeatingPreviewRequestLocked(generation: Long) {
         if (generation != sessionGeneration.get() || !isOpenRequested) return
+        if (extensionSession != null) {
+            updateExtensionRepeatingRequestLocked(generation)
+            return
+        }
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface?.takeIf(Surface::isValid) ?: return
@@ -1323,9 +1499,14 @@ class PrismCameraController(
         val previewSize = activePreviewSize ?: lens.supportedPreviewSizes.first()
         val resolvedPro = resolveCurrentProParamsLocked(logical, lens)
         val targets = buildRepeatingTargetsLocked(surface)
+        val enableFaceDetection = (
+            currentSessionMode == CaptureSessionMode.PORTRAIT_PHOTO ||
+                currentSessionMode == CaptureSessionMode.PORTRAIT_VIDEO
+            ) && logical.portraitCapabilities.supportsFaceDetection
         val requestConfig = PreviewRequestConfig(
             zoomRatio = currentZoomRatio,
             flashMode = currentFlashMode,
+            enableFaceDetection = enableFaceDetection,
             meteringRectangle = activeMeteringRect,
             useSingleShotAf = useSingleShotAf,
             resolvedPro = resolvedPro,
@@ -1391,6 +1572,117 @@ class PrismCameraController(
         }
     }
 
+    private fun updateExtensionRepeatingRequestLocked(generation: Long) {
+        if (generation != sessionGeneration.get() || !isOpenRequested) return
+        val device = cameraDevice ?: return
+        val extSession = extensionSession ?: return
+        val surface = previewSurface?.takeIf(Surface::isValid) ?: return
+        val logical = activeLogicalCamera ?: return
+        val lens = activeLens ?: return
+
+        val previewSize = activePreviewSize ?: lens.supportedPreviewSizes.first()
+        val portraitCaps = logical.portraitCapabilities
+        val resolvedPortrait = resolvePortraitConfigLocked(logical)
+
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            builder.addTarget(surface)
+            if (portraitCaps.supportsExtensionStrength && resolvedPortrait != null) {
+                builder.set(CaptureRequest.EXTENSION_STRENGTH, resolvedPortrait.extensionStrengthInt)
+            }
+            if (portraitCaps.supportsZoomInExtension) {
+                val clampedZoom = currentZoomRatio.coerceIn(
+                    logical.zoomRatioRange.start,
+                    logical.zoomRatioRange.endInclusive,
+                )
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZoom)
+            }
+            if (portraitCaps.supportsTapFocusInExtension && activeMeteringRect != null) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(activeMeteringRect))
+            }
+            if (portraitCaps.supportsFlashInExtension) {
+                val aeMode = when (currentFlashMode) {
+                    FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
+                    FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                    FlashMode.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                }
+                builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+            }
+
+            extSession.setRepeatingRequest(
+                builder.build(),
+                cameraThread.executor,
+                createExtensionRepeatingCallback(generation),
+            )
+
+            val previousPhysicalId = (_sessionState.value as? CameraSessionState.Streaming)
+                ?.activePhysicalCameraId
+                ?: lens.physicalCameraId
+
+            _sessionState.value = CameraSessionState.Streaming(
+                logicalCamera = logical,
+                activeLens = lens,
+                activePhysicalCameraId = previousPhysicalId,
+                previewSize = previewSize,
+                zoomRatio = currentZoomRatio,
+                sensorOrientation = logical.sensorOrientation,
+            )
+        } catch (accessException: CameraAccessException) {
+            _sessionState.value = CameraSessionState.Error(
+                reason = accessException.toErrorReason(),
+                message = accessException.message ?: "Failed to start extension bokeh preview",
+            )
+        } catch (illegalState: IllegalStateException) {
+            _sessionState.value = CameraSessionState.Error(
+                reason = CameraErrorReason.SESSION_CONFIG_FAILED,
+                message = illegalState.message ?: "Extension session closed while updating request",
+            )
+        }
+    }
+
+    private fun createExtensionRepeatingCallback(generation: Long): CameraExtensionSession.ExtensionCaptureCallback =
+        object : CameraExtensionSession.ExtensionCaptureCallback() {
+            override fun onCaptureResultAvailable(
+                session: CameraExtensionSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult,
+            ) {
+                if (generation != sessionGeneration.get()) return
+                val reportedPhysicalId =
+                    result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                val current = _sessionState.value
+                if (
+                    reportedPhysicalId != null &&
+                    current is CameraSessionState.Streaming &&
+                    current.activePhysicalCameraId != reportedPhysicalId
+                ) {
+                    _sessionState.value = current.copy(activePhysicalCameraId = reportedPhysicalId)
+                }
+                updateTelemetryIfDueLocked(result)
+                for (observer in captureResultObservers) {
+                    observer.onCaptureCompleted(request, result)
+                }
+            }
+        }
+
+    private fun resolvePortraitConfigLocked(
+        logical: LogicalCameraInfo,
+    ): ResolvedPortraitConfig? {
+        if (
+            currentSessionMode != CaptureSessionMode.PORTRAIT_PHOTO &&
+            currentSessionMode != CaptureSessionMode.PORTRAIT_VIDEO
+        ) {
+            return null
+        }
+        return PortraitCapabilityResolver.resolve(
+            mode = currentSessionMode,
+            capabilities = logical.portraitCapabilities,
+            bokehStrength = currentPortraitBokehStrength,
+            targetAspectRatio = targetAspectRatio,
+            forceFallback = logical.cameraId in extensionFailedCameraIds,
+        )
+    }
+
     private fun buildRepeatingTargetsLocked(preview: Surface): List<Surface> =
         if (isVideoRecordingActive && recordingTargetSurfaces.isNotEmpty()) {
             (listOf(preview) + recordingTargetSurfaces.map { it.surface }.filter(Surface::isValid)).distinct()
@@ -1423,6 +1715,11 @@ class PrismCameraController(
 
     private fun restoreContinuousPreviewLocked(generation: Long) {
         if (generation != sessionGeneration.get() || !isOpenRequested) return
+        if (extensionSession != null) {
+            clearTapToFocusStateLocked()
+            updateExtensionRepeatingRequestLocked(generation)
+            return
+        }
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val surface = previewSurface?.takeIf(Surface::isValid) ?: return
@@ -1502,6 +1799,7 @@ class PrismCameraController(
                 }
 
                 recordFrameTimingLocked(result, reportedPhysicalId)
+                updatePortraitFaceFocusLocked(result)
                 updateTelemetryIfDueLocked(result)
 
                 for (observer in captureResultObservers) {
@@ -1535,6 +1833,44 @@ class PrismCameraController(
         )
     }
 
+    private fun updatePortraitFaceFocusLocked(result: TotalCaptureResult) {
+        if (
+            currentSessionMode != CaptureSessionMode.PORTRAIT_PHOTO &&
+            currentSessionMode != CaptureSessionMode.PORTRAIT_VIDEO
+        ) {
+            return
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs < manualPortraitTapUntilUptimeMs) return
+
+        val faces = result.get(CaptureResult.STATISTICS_FACES)
+        if (faces.isNullOrEmpty()) return
+
+        val logical = activeLogicalCamera ?: return
+        val chars = activeCharacteristics ?: return
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+
+        val primaryFace = faces.maxByOrNull { face ->
+            val bounds = face.bounds
+            val area = bounds.width().coerceAtLeast(0).toLong() * bounds.height().coerceAtLeast(0).toLong()
+            area + face.score.toLong() * 5_000L
+        } ?: return
+
+        val b = primaryFace.bounds
+        val projected = PortraitFocusMapper.fromSensorFaceBounds(
+            faceRect = SensorRect(b.left, b.top, b.right, b.bottom),
+            activeArrayWidth = activeArray.width(),
+            activeArrayHeight = activeArray.height(),
+            sensorOrientationDegrees = logical.sensorOrientation,
+            facing = logical.facing,
+            zoomRatio = currentZoomRatio,
+        )
+        _portraitFocusMask.value = PortraitFocusMapper.smoothTowards(
+            current = _portraitFocusMask.value,
+            target = projected,
+        )
+    }
+
     private fun updateTelemetryIfDueLocked(result: TotalCaptureResult) {
         val nowMs = SystemClock.elapsedRealtime()
         if (nowMs - lastTelemetryEmitUptimeMs < TELEMETRY_UPDATE_INTERVAL_MS) return
@@ -1559,6 +1895,12 @@ class PrismCameraController(
     }
 
     private fun closeSessionLocked() {
+        val extSession = extensionSession
+        if (extSession != null) {
+            extensionSession = null
+            runCatching { extSession.stopRepeating() }
+            runCatching { extSession.close() }
+        }
         val session = captureSession ?: return
         captureSession = null
         runCatching { session.stopRepeating() }

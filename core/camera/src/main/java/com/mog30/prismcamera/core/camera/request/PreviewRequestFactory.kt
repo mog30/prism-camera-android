@@ -20,6 +20,7 @@ data class PreviewRequestConfig(
     val zoomRatio: Float = 1f,
     val flashMode: FlashMode = FlashMode.OFF,
     val enableOpticalStabilization: Boolean = true,
+    val enableFaceDetection: Boolean = false,
     val meteringRectangle: MeteringRectangle? = null,
     val useSingleShotAf: Boolean = false,
     val resolvedPro: ResolvedCaptureParams = ResolvedCaptureParams.AUTO,
@@ -55,6 +56,7 @@ class PreviewRequestFactory {
             preferSingleShotAf = config.useSingleShotAf,
             resolvedPro = config.resolvedPro,
             sensorPixelMode = config.resolvedPro.previewSensorPixelMode,
+            enableFaceDetection = config.enableFaceDetection,
         )
         return builder
     }
@@ -77,6 +79,7 @@ class PreviewRequestFactory {
             preferSingleShotAf = config.useSingleShotAf,
             resolvedPro = config.resolvedPro,
             sensorPixelMode = config.resolvedPro.captureSensorPixelMode,
+            enableFaceDetection = config.enableFaceDetection,
         )
         return builder
     }
@@ -117,6 +120,7 @@ class PreviewRequestFactory {
         preferSingleShotAf: Boolean,
         resolvedPro: ResolvedCaptureParams,
         sensorPixelMode: SensorPixelMode,
+        enableFaceDetection: Boolean = false,
     ) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
@@ -126,6 +130,7 @@ class PreviewRequestFactory {
         applyWhiteBalance(builder, characteristics, resolvedPro)
         applyZoomRatio(builder, characteristics, zoomRatio)
         applyTargetFpsRange(builder, characteristics, resolvedPro)
+        applyFaceDetection(builder, characteristics, enableFaceDetection)
 
         if (!resolvedPro.useManualFocus && !resolvedPro.useManualAe) {
             applyMeteringRegions(builder, characteristics, meteringRectangle)
@@ -134,6 +139,30 @@ class PreviewRequestFactory {
             applyOpticalStabilization(builder, characteristics)
         }
         applyVideoStabilization(builder, characteristics, resolvedPro)
+    }
+
+    private fun applyFaceDetection(
+        builder: CaptureRequest.Builder,
+        characteristics: CameraCharacteristics,
+        enableFaceDetection: Boolean,
+    ) {
+        val availableModes = characteristics
+            .get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+            ?: return
+        val mode = if (enableFaceDetection) {
+            when {
+                CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE in availableModes ->
+                    CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE
+                CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL in availableModes ->
+                    CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL
+                else -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+            }
+        } else {
+            CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+        }
+        if (mode in availableModes) {
+            builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, mode)
+        }
     }
 
     private fun applySensorPixelMode(

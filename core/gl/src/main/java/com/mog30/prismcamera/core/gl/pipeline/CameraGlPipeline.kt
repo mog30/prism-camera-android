@@ -12,6 +12,9 @@ import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingSurfaceRouter
 import com.mog30.prismcamera.core.camera.session.PrismCameraController
 import com.mog30.prismcamera.core.gl.egl.EglCore
+import com.mog30.prismcamera.core.gl.lut.BuiltInLutLibrary
+import com.mog30.prismcamera.core.gl.lut.Lut3dTable
+import com.mog30.prismcamera.core.gl.lut.LutFilterSpec
 import com.mog30.prismcamera.core.gl.mesh.RollingShutterMeshBuilder
 import com.mog30.prismcamera.core.gl.renderer.StabilizedOesRenderer
 import com.mog30.prismcamera.core.sensors.engine.CameraMotionSensorEngine
@@ -39,8 +42,11 @@ class CameraGlPipeline(
 ) : VideoRecordingSurfaceRouter {
 
     private val lock = Any()
+    private val lutLock = Any()
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
+    private var pendingLutTable: Lut3dTable? = null
+    private var lutUploadDirty: Boolean = false
 
     // GL-thread-confined state.
     private val eglCore = EglCore()
@@ -67,8 +73,21 @@ class CameraGlPipeline(
     @Volatile
     private var currentZoomRatio: Float = 1f
 
+    @Volatile
+    private var currentLutFilter: LutFilterSpec = LutFilterSpec.NONE
+
+    @Volatile
+    private var portraitBokehEnabled: Boolean = false
+
+    @Volatile
+    private var portraitBokehStrength: Float = 0f
+
     override val isExternalPipelineActive: Boolean
-        get() = running && stabilizationActive
+        get() = running && (
+            stabilizationActive ||
+                currentLutFilter.isActive ||
+                (portraitBokehEnabled && portraitBokehStrength > 0.001f)
+            )
 
     fun start(
         inputSize: CameraSize,
@@ -94,6 +113,11 @@ class CameraGlPipeline(
             if (!eglCore.isInitialized) {
                 eglCore.initialize()
                 renderer.initialize()
+                synchronized(lutLock) {
+                    if (pendingLutTable != null) {
+                        lutUploadDirty = true
+                    }
+                }
             }
 
             val existingSurface = cameraInputSurface
@@ -151,6 +175,38 @@ class CameraGlPipeline(
         currentIntrinsics = intrinsics
         currentZoomRatio = zoomRatio
         this.stabilizationActive = stabilizationActive
+    }
+
+    /**
+     * Activates or clears a real-time 3D LUT filter on the GPU pipeline. Works both standalone
+     * (identity mesh, zero crop) and combined in a single GPU pass with Super-Steady stabilization.
+     */
+    fun setLutFilter(
+        filter: LutFilterSpec,
+        customTable: Lut3dTable? = null,
+    ) {
+        val resolvedTable = if (filter.isActive) {
+            customTable ?: BuiltInLutLibrary.getTable(filter.presetId)
+        } else {
+            null
+        }
+        currentLutFilter = filter
+        synchronized(lutLock) {
+            pendingLutTable = resolvedTable
+            lutUploadDirty = true
+        }
+    }
+
+    /**
+     * Enables or disables real-time software Portrait Bokeh blur in the GPU shader (used for
+     * Portrait Video and devices without hardware `EXTENSION_BOKEH`).
+     */
+    fun setPortraitBokeh(
+        enabled: Boolean,
+        strength: Float,
+    ) {
+        portraitBokehEnabled = enabled
+        portraitBokehStrength = if (enabled) strength.coerceIn(0f, 1f) else 0f
     }
 
     override suspend fun attachRecordingSurface(
@@ -262,6 +318,22 @@ class CameraGlPipeline(
         st.getTransformMatrix(stMatrix)
         val frameTimestampNs = st.timestamp
 
+        var tableToUpload: Lut3dTable? = null
+        var shouldUploadLut = false
+        synchronized(lutLock) {
+            if (lutUploadDirty) {
+                tableToUpload = pendingLutTable
+                lutUploadDirty = false
+                shouldUploadLut = true
+            }
+        }
+        if (shouldUploadLut) {
+            renderer.uploadLut3d(tableToUpload)
+        }
+        val activeLutIntensity = if (currentLutFilter.isActive) currentLutFilter.clampedIntensity else 0f
+        val activeBokehStrength = if (portraitBokehEnabled) portraitBokehStrength else 0f
+        val focusMask = cameraController.portraitFocusMask.value
+
         val scratchVertices = renderer.getScratchVertexArray()
         if (stabilizationActive) {
             val timing = cameraController.frameTimingStore.findForSurfaceTimestamp(frameTimestampNs)
@@ -302,7 +374,14 @@ class CameraGlPipeline(
         // Pass 1: Viewfinder preview surface.
         if (displayEglSurface !== EGL14.EGL_NO_SURFACE && displayWidth > 0 && displayHeight > 0) {
             if (eglCore.makeCurrent(displayEglSurface)) {
-                renderer.draw(displayWidth, displayHeight, stMatrix)
+                renderer.draw(
+                    viewportWidth = displayWidth,
+                    viewportHeight = displayHeight,
+                    stMatrix = stMatrix,
+                    lutIntensity = activeLutIntensity,
+                    bokehStrength = activeBokehStrength,
+                    focusMask = focusMask,
+                )
                 eglCore.swapBuffers(displayEglSurface)
             }
         }
@@ -310,7 +389,14 @@ class CameraGlPipeline(
         // Pass 2: Active MediaRecorder video encoder surface with hardware presentation timestamp.
         if (encoderEglSurface !== EGL14.EGL_NO_SURFACE && encoderWidth > 0 && encoderHeight > 0) {
             if (eglCore.makeCurrent(encoderEglSurface)) {
-                renderer.draw(encoderWidth, encoderHeight, stMatrix)
+                renderer.draw(
+                    viewportWidth = encoderWidth,
+                    viewportHeight = encoderHeight,
+                    stMatrix = stMatrix,
+                    lutIntensity = activeLutIntensity,
+                    bokehStrength = activeBokehStrength,
+                    focusMask = focusMask,
+                )
                 eglCore.setPresentationTime(encoderEglSurface, frameTimestampNs)
                 eglCore.swapBuffers(encoderEglSurface)
             }

@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.ColorLens
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
@@ -104,11 +105,16 @@ fun TopCameraHudBar(
     highResBadgeLabel: String?,
     isSuperSteadyAvailable: Boolean,
     isSuperSteadyEnabled: Boolean,
+    isLutAvailable: Boolean,
+    isLutSelected: Boolean,
+    lutHudLabel: String?,
+    portraitHudLabel: String?,
     slowMoHudLabel: String?,
     controlsLocked: Boolean,
     onCycleFlashMode: () -> Unit,
     onToggleHighRes: () -> Unit,
     onToggleSuperSteady: () -> Unit,
+    onToggleLutPanel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val flashIcon = when (flashMode) {
@@ -185,6 +191,29 @@ fun TopCameraHudBar(
                     )
                 }
             }
+
+            if (isLutAvailable) {
+                FilledIconToggleButton(
+                    checked = isLutSelected,
+                    enabled = !controlsLocked,
+                    onCheckedChange = { onToggleLutPanel() },
+                    shapes = IconButtonDefaults.toggleableShapes(),
+                    modifier = Modifier.size(
+                        IconButtonDefaults.smallContainerSize(
+                            widthOption = IconButtonDefaults.IconButtonWidthOption.Uniform,
+                        ),
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ColorLens,
+                        contentDescription = if (isLutSelected) {
+                            "Live 3D LUT filter active"
+                        } else {
+                            "Open Live 3D LUT filters"
+                        },
+                    )
+                }
+            }
         }
 
         Surface(
@@ -214,6 +243,20 @@ fun TopCameraHudBar(
                         text = "STEADY",
                         style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                         color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (portraitHudLabel != null) {
+                    Text(
+                        text = portraitHudLabel,
+                        style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (lutHudLabel != null) {
+                    Text(
+                        text = lutHudLabel,
+                        style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                        color = MaterialTheme.colorScheme.tertiary,
                     )
                 }
                 if (slowMoHudLabel != null) {

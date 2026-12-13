@@ -41,15 +41,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.capability.PortraitBackend
 import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
 import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
+import com.mog30.prismcamera.core.gl.lut.LutPresetId
 import com.mog30.prismcamera.core.ui.components.ShutterButtonMode
 import com.mog30.prismcamera.feature.pro.components.ProControlsOverlay
 import com.mog30.prismcamera.feature.pro.components.ProTelemetryStrip
 import com.mog30.prismcamera.feature.viewfinder.components.CameraModeFloatingToolbar
 import com.mog30.prismcamera.feature.viewfinder.components.CameraPermissionScreen
 import com.mog30.prismcamera.feature.viewfinder.components.LensSwitcherBar
+import com.mog30.prismcamera.feature.viewfinder.components.LutFilterPanel
+import com.mog30.prismcamera.feature.viewfinder.components.PortraitControlsPanel
 import com.mog30.prismcamera.feature.viewfinder.components.RecordingTimerPill
 import com.mog30.prismcamera.feature.viewfinder.components.ShutterControlRow
 import com.mog30.prismcamera.feature.viewfinder.components.SlowMoControlsPanel
@@ -99,9 +103,10 @@ fun ViewfinderRoute(
         viewModel.onAudioPermissionStatusChanged(audioGranted)
     }
 
-    // Request RECORD_AUDIO once when entering Pro Video (recording still works muted if denied).
-    LaunchedEffect(uiState.selectedMode, uiState.hasCameraPermission) {
-        if (uiState.selectedMode == CameraMode.PRO_VIDEO && uiState.hasCameraPermission) {
+    // Request RECORD_AUDIO once when entering Pro Video or Portrait Video (still records muted if denied).
+    LaunchedEffect(uiState.selectedMode, uiState.isPortraitVideo, uiState.hasCameraPermission) {
+        val needsAudio = uiState.isVideoLikeMode && !uiState.isSlowMotionMode
+        if (needsAudio && uiState.hasCameraPermission) {
             val audioGranted = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.RECORD_AUDIO,
@@ -157,6 +162,11 @@ fun ViewfinderRoute(
         onCycleFlashMode = viewModel::onCycleFlashMode,
         onToggleHighRes = viewModel::onToggleHighRes,
         onToggleSuperSteady = viewModel::onToggleSuperSteady,
+        onToggleLutPanel = viewModel::onToggleLutPanel,
+        onSelectLutPreset = viewModel::onSelectLutPreset,
+        onSetLutIntensity = viewModel::onSetLutIntensity,
+        onSetPortraitVideo = viewModel::onSetPortraitVideo,
+        onSetPortraitBokehStrength = viewModel::onSetPortraitBokehStrength,
         onSelectMode = viewModel::onSelectMode,
         onSelectSlowMotionRatio = viewModel::onSelectSlowMotionRatio,
         onSetSlowMotionFpsMode = viewModel::onSetSlowMotionFpsMode,
@@ -188,6 +198,11 @@ private fun ViewfinderScreen(
     onCycleFlashMode: () -> Unit,
     onToggleHighRes: () -> Unit,
     onToggleSuperSteady: () -> Unit,
+    onToggleLutPanel: () -> Unit,
+    onSelectLutPreset: (LutPresetId) -> Unit,
+    onSetLutIntensity: (Float) -> Unit,
+    onSetPortraitVideo: (Boolean) -> Unit,
+    onSetPortraitBokehStrength: (Float) -> Unit,
     onSelectMode: (CameraMode) -> Unit,
     onSelectSlowMotionRatio: (SlowMotionRatio) -> Unit,
     onSetSlowMotionFpsMode: (SlowMotionFpsMode) -> Unit,
@@ -207,6 +222,23 @@ private fun ViewfinderScreen(
         uiState.recordingState !is VideoRecordingState.Finalizing
     val slowMoHudLabel = uiState.resolvedSlowMotion?.let { cfg ->
         "${cfg.captureFps} FPS · ${cfg.ratio.label}"
+    }
+    val lutHudLabel = if (uiState.activeLutFilter.isActive) {
+        uiState.availableLutPresets
+            .firstOrNull { it.id == uiState.activeLutFilter.presetId }
+            ?.shortLabel
+            ?.uppercase()
+    } else {
+        null
+    }
+    val portraitHudLabel = if (uiState.isPortraitMode) {
+        when (uiState.portraitBackend) {
+            PortraitBackend.HARDWARE_EXTENSION_BOKEH -> "BOKEH"
+            PortraitBackend.GL_BOKEH_FALLBACK -> if (uiState.isPortraitVideo) "BOKEH VID" else "BOKEH"
+            null -> "BOKEH"
+        }
+    } else {
+        null
     }
 
     Box(
@@ -271,11 +303,16 @@ private fun ViewfinderScreen(
                 highResBadgeLabel = uiState.highResBadgeLabel,
                 isSuperSteadyAvailable = uiState.isSuperSteadyAvailable,
                 isSuperSteadyEnabled = uiState.isSuperSteadyEnabled,
+                isLutAvailable = uiState.isLutAvailable,
+                isLutSelected = uiState.isLutPanelExpanded || uiState.activeLutFilter.isActive,
+                lutHudLabel = lutHudLabel,
+                portraitHudLabel = portraitHudLabel,
                 slowMoHudLabel = slowMoHudLabel,
                 controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
                 onCycleFlashMode = onCycleFlashMode,
                 onToggleHighRes = onToggleHighRes,
                 onToggleSuperSteady = onToggleSuperSteady,
+                onToggleLutPanel = onToggleLutPanel,
             )
 
             AnimatedVisibility(
@@ -326,6 +363,26 @@ private fun ViewfinderScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ProControlsOverlay()
+
+            LutFilterPanel(
+                visible = uiState.isLutPanelExpanded && uiState.isLutAvailable && !uiState.isRecordingBusy,
+                presets = uiState.availableLutPresets,
+                activeFilter = uiState.activeLutFilter,
+                controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
+                onSelectPreset = onSelectLutPreset,
+                onIntensityChange = onSetLutIntensity,
+            )
+
+            PortraitControlsPanel(
+                visible = uiState.isPortraitMode && !uiState.isRecordingBusy,
+                isPortraitVideo = uiState.isPortraitVideo,
+                bokehStrength = uiState.portraitBokehStrength,
+                backend = uiState.portraitBackend,
+                hasDetectedFace = uiState.portraitHasDetectedFace,
+                supportsStrengthControl = uiState.supportsPortraitStrengthControl,
+                onSetPortraitVideo = onSetPortraitVideo,
+                onBokehStrengthChange = onSetPortraitBokehStrength,
+            )
 
             SlowMoControlsPanel(
                 visible = uiState.isSlowMotionMode && !uiState.isRecordingBusy,

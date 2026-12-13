@@ -9,6 +9,8 @@ enum class CaptureSessionMode {
     PRO_PHOTO,
     PRO_VIDEO,
     SLOW_MOTION,
+    PORTRAIT_PHOTO,
+    PORTRAIT_VIDEO,
 }
 
 /**

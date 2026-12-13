@@ -12,6 +12,7 @@ val viewfinderModule = module {
             videoCaptureEngine = get(),
             sensorEngine = get(),
             glPipeline = get(),
+            photoPostProcessor = get(),
         )
     }
 }

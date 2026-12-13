@@ -3,6 +3,8 @@ package com.mog30.prismcamera.core.camera.capture
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraExtensionSession
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
@@ -18,6 +20,7 @@ import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.SizeSelector
 import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
+import com.mog30.prismcamera.core.camera.request.FlashMode
 import com.mog30.prismcamera.core.camera.request.PreviewRequestConfig
 import com.mog30.prismcamera.core.camera.request.PreviewRequestFactory
 import com.mog30.prismcamera.core.camera.request.StillCaptureRequestConfig
@@ -64,18 +67,39 @@ class AutoPhotoCaptureEngine(
 
     private val pendingJpegDeferred = AtomicReference<CompletableDeferred<CapturedJpegPayload>?>(null)
 
+    @Volatile
+    private var photoPostProcessor: PhotoJpegPostProcessor? = null
+
+    fun setPhotoPostProcessor(processor: PhotoJpegPostProcessor?) {
+        photoPostProcessor = processor
+    }
+
     // Strictly confined to cameraThread.
     private var jpegImageReader: ImageReader? = null
     private var jpegReaderSize: CameraSize? = null
 
     private val surfaceProvider = SessionSurfaceProvider { logical, lens, aspectRatio, sessionMode, proSettings ->
-        if (sessionMode == CaptureSessionMode.PRO_VIDEO || sessionMode == CaptureSessionMode.SLOW_MOTION) {
+        if (
+            sessionMode == CaptureSessionMode.PRO_VIDEO ||
+            sessionMode == CaptureSessionMode.SLOW_MOTION ||
+            sessionMode == CaptureSessionMode.PORTRAIT_VIDEO
+        ) {
             closeImageReaderLocked()
             return@SessionSurfaceProvider emptyList()
         }
         val effectiveHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens)
-        val useHighRes = proSettings.isHighResEnabled && effectiveHighRes.supportsHighResPhoto
-        val targetSize = if (useHighRes) {
+        val useHighRes = sessionMode != CaptureSessionMode.PORTRAIT_PHOTO &&
+            proSettings.isHighResEnabled &&
+            effectiveHighRes.supportsHighResPhoto
+        val targetSize = if (
+            sessionMode == CaptureSessionMode.PORTRAIT_PHOTO &&
+            logical.portraitCapabilities.canUseHardwareExtensionPhoto
+        ) {
+            SizeSelector.chooseOptimalJpegSize(
+                available = logical.portraitCapabilities.extensionJpegSizes,
+                targetAspectRatio = aspectRatio,
+            )
+        } else if (useHighRes) {
             UltraHighResFilter.chooseHighResJpegSize(
                 capabilities = effectiveHighRes,
                 preferredSize = proSettings.photoResolution,
@@ -156,8 +180,11 @@ class AutoPhotoCaptureEngine(
             val targetSurface = getImageReaderSurfaceOnCameraThread()
                 ?: return Result.failure(IllegalStateException("JPEG ImageReader surface is unavailable"))
 
-            // 1. Run AF / AE precapture convergence (bounded by timeout so dark scenes never hang).
-            awaitAfAePrecapture(snapshot)
+            // 1. Run AF / AE precapture convergence for regular sessions (OEM extension sessions
+            //    manage AF/AE internally during CameraExtensionSession.capture).
+            if (!snapshot.isExtensionSession) {
+                awaitAfAePrecapture(snapshot)
+            }
 
             // 2. Compute accurate EXIF JPEG orientation from sensor mounting + device rotation.
             val jpegOrientation = OrientationCalculator.computeJpegOrientation(
@@ -175,24 +202,40 @@ class AutoPhotoCaptureEngine(
             )
 
             // 4. Await JPEG payload from ImageReader.OnImageAvailableListener (account for long Pro
-            //    shutter and full-sensor Ultra High-Res Bayer remosaicing).
+            //    shutter, Ultra High-Res Bayer remosaicing, and multi-frame bokeh extension latency).
             val manualExposureMs = (snapshot.resolvedPro.manualExposureTimeNs ?: 0L) / 1_000_000L
             val highResBonusMs = if (snapshot.resolvedPro.usesHighResCapture) {
                 HIGH_RES_REMOSAIC_EXTRA_TIMEOUT_MS
             } else {
                 0L
             }
+            val extensionLatencyBonusMs = if (snapshot.isExtensionSession) {
+                maxOf(
+                    EXTENSION_CAPTURE_EXTRA_TIMEOUT_MS,
+                    snapshot.logicalCamera.portraitCapabilities.estimatedCaptureLatencyMaxMs,
+                )
+            } else {
+                0L
+            }
             val imageWaitTimeoutMs = maxOf(
-                IMAGE_AVAILABLE_TIMEOUT_MS + highResBonusMs,
-                manualExposureMs + IMAGE_AVAILABLE_TIMEOUT_MS + highResBonusMs,
+                IMAGE_AVAILABLE_TIMEOUT_MS + highResBonusMs + extensionLatencyBonusMs,
+                manualExposureMs + IMAGE_AVAILABLE_TIMEOUT_MS + highResBonusMs + extensionLatencyBonusMs,
             )
             val payload = withTimeout(imageWaitTimeoutMs) {
                 deferred.await()
             }
 
-            // 5. Persist JPEG to MediaStore on Dispatchers.IO.
+            // 5. Apply optional post-processing (e.g., 3D LUT / software bokeh) while preserving EXIF.
+            val activeProcessor = photoPostProcessor?.takeIf { it.isProcessingActive }
+            val finalJpegBytes = if (activeProcessor != null) {
+                activeProcessor.processJpeg(payload.bytes)
+            } else {
+                payload.bytes
+            }
+
+            // 6. Persist JPEG to MediaStore on Dispatchers.IO.
             val saved = mediaStorePhotoSaver.saveJpeg(
-                jpegBytes = payload.bytes,
+                jpegBytes = finalJpegBytes,
                 width = payload.width,
                 height = payload.height,
             )
@@ -287,6 +330,7 @@ class AutoPhotoCaptureEngine(
         }
 
     private suspend fun awaitAfAePrecapture(snapshot: ActiveSessionSnapshot) {
+        val regularSession = snapshot.session ?: return
         val hasMovableFocus =
             snapshot.activeLens.minFocusDistanceDiopters > 0f && !snapshot.resolvedPro.useManualFocus
         val availableAeModes =
@@ -353,7 +397,7 @@ class AutoPhotoCaptureEngine(
                             CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START,
                         )
                     }
-                    snapshot.session.captureSingleRequest(
+                    regularSession.captureSingleRequest(
                         triggerBuilder.build(),
                         cameraThread.executor,
                         object : CameraCaptureSession.CaptureCallback() {
@@ -387,6 +431,65 @@ class AutoPhotoCaptureEngine(
     ) {
         cameraThread.executor.execute {
             try {
+                val extSession = snapshot.extensionSession
+                if (extSession != null) {
+                    val portraitCaps = snapshot.logicalCamera.portraitCapabilities
+                    val builder = snapshot.device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                    builder.addTarget(stillSurface)
+                    builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
+                    builder.set(CaptureRequest.JPEG_QUALITY, EXTENSION_JPEG_QUALITY)
+                    if (portraitCaps.supportsExtensionStrength && snapshot.portraitConfig != null) {
+                        builder.set(
+                            CaptureRequest.EXTENSION_STRENGTH,
+                            snapshot.portraitConfig.extensionStrengthInt,
+                        )
+                    }
+                    if (portraitCaps.supportsZoomInExtension) {
+                        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, snapshot.zoomRatio)
+                    }
+                    if (portraitCaps.supportsTapFocusInExtension && snapshot.activeMeteringRect != null) {
+                        builder.set(
+                            CaptureRequest.CONTROL_AF_REGIONS,
+                            arrayOf(snapshot.activeMeteringRect),
+                        )
+                    }
+                    if (portraitCaps.supportsFlashInExtension) {
+                        val aeMode = when (snapshot.flashMode) {
+                            FlashMode.OFF -> CameraMetadata.CONTROL_AE_MODE_ON
+                            FlashMode.AUTO -> CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH
+                            FlashMode.ON -> CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                        }
+                        builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+                    }
+                    extSession.capture(
+                        builder.build(),
+                        cameraThread.executor,
+                        object : CameraExtensionSession.ExtensionCaptureCallback() {
+                            override fun onCaptureFailed(
+                                session: CameraExtensionSession,
+                                request: CaptureRequest,
+                            ) {
+                                payloadDeferred.completeExceptionally(
+                                    IllegalStateException("Portrait extension capture failed"),
+                                )
+                            }
+
+                            override fun onCaptureFailed(
+                                session: CameraExtensionSession,
+                                request: CaptureRequest,
+                                failure: Int,
+                            ) {
+                                payloadDeferred.completeExceptionally(
+                                    IllegalStateException("Portrait extension capture failed (code=$failure)"),
+                                )
+                            }
+                        },
+                    )
+                    return@execute
+                }
+
+                val regularSession = snapshot.session
+                    ?: throw IllegalStateException("Capture session is unavailable")
                 val stillBuilder = previewRequestFactory.createStillCaptureRequestBuilder(
                     cameraDevice = snapshot.device,
                     characteristics = snapshot.characteristics,
@@ -399,7 +502,7 @@ class AutoPhotoCaptureEngine(
                         resolvedPro = snapshot.resolvedPro,
                     ),
                 )
-                snapshot.session.captureSingleRequest(
+                regularSession.captureSingleRequest(
                     stillBuilder.build(),
                     cameraThread.executor,
                     object : CameraCaptureSession.CaptureCallback() {
@@ -427,5 +530,7 @@ class AutoPhotoCaptureEngine(
         private const val PRECAPTURE_CONVERGENCE_TIMEOUT_MS = 1_200L
         private const val IMAGE_AVAILABLE_TIMEOUT_MS = 5_000L
         private const val HIGH_RES_REMOSAIC_EXTRA_TIMEOUT_MS = 5_000L
+        private const val EXTENSION_CAPTURE_EXTRA_TIMEOUT_MS = 4_000L
+        private const val EXTENSION_JPEG_QUALITY: Byte = 95
     }
 }

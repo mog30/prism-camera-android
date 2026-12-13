@@ -4,8 +4,10 @@ import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraExtensionCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.media.MediaRecorder
 import android.view.SurfaceHolder
 
@@ -140,6 +142,11 @@ class CameraCapabilityInspector(
         )
         val highSpeedCapabilities = characteristics.extractHighSpeedCapabilities(capabilities)
         val opticalIntrinsics = characteristics.extractOpticalIntrinsics()
+        val portraitCapabilities = extractPortraitCapabilities(
+            cameraId = cameraId,
+            characteristics = characteristics,
+            capabilities = capabilities,
+        )
 
         return LogicalCameraInfo(
             cameraId = cameraId,
@@ -157,6 +164,7 @@ class CameraCapabilityInspector(
             ultraHighResCapabilities = logicalUltraHighRes,
             highSpeedCapabilities = highSpeedCapabilities,
             opticalIntrinsics = opticalIntrinsics,
+            portraitCapabilities = portraitCapabilities,
         )
     }
 
@@ -445,6 +453,109 @@ class CameraCapabilityInspector(
             activeWidth = activeWidth,
             activeHeight = activeHeight,
             timestampSource = tsSource,
+        )
+    }
+
+    private fun extractPortraitCapabilities(
+        cameraId: String,
+        characteristics: CameraCharacteristics,
+        capabilities: Set<Int>,
+    ): PortraitBokehCapabilities {
+        val faceDetectModes = characteristics
+            .get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+            ?.toSet()
+            .orEmpty()
+        val supportsFaceDetection = faceDetectModes.any { mode ->
+            mode == CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE ||
+                mode == CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL
+        }
+        val maxFaceCount = if (supportsFaceDetection) {
+            characteristics.get(CameraCharacteristics.STATISTICS_INFO_MAX_FACE_COUNT) ?: 0
+        } else {
+            0
+        }
+        val supportsDepthOutput =
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT in capabilities
+
+        val extChars = runCatching {
+            cameraManager.getCameraExtensionCharacteristics(cameraId)
+        }.getOrNull()
+
+        val bokehSupported = runCatching {
+            extChars?.isExtensionSupported(CameraExtensionCharacteristics.EXTENSION_BOKEH) == true
+        }.getOrDefault(false)
+
+        if (!bokehSupported || extChars == null) {
+            return PortraitBokehCapabilities(
+                supportsExtensionBokeh = false,
+                supportsFaceDetection = supportsFaceDetection,
+                maxFaceCount = maxFaceCount,
+                supportsDepthOutput = supportsDepthOutput,
+            )
+        }
+
+        val holderSizes = runCatching {
+            extChars.getExtensionSupportedSizes(
+                CameraExtensionCharacteristics.EXTENSION_BOKEH,
+                SurfaceHolder::class.java,
+            )
+        }.getOrDefault(emptyList())
+            .map(CameraSize::fromAndroidSize)
+            .distinct()
+            .sortedByDescending { it.area }
+
+        val surfaceTextureSizes = runCatching {
+            extChars.getExtensionSupportedSizes(
+                CameraExtensionCharacteristics.EXTENSION_BOKEH,
+                SurfaceTexture::class.java,
+            )
+        }.getOrDefault(emptyList())
+            .map(CameraSize::fromAndroidSize)
+            .distinct()
+            .sortedByDescending { it.area }
+
+        val jpegSizes = runCatching {
+            extChars.getExtensionSupportedSizes(
+                CameraExtensionCharacteristics.EXTENSION_BOKEH,
+                ImageFormat.JPEG,
+            )
+        }.getOrDefault(emptyList())
+            .map(CameraSize::fromAndroidSize)
+            .distinct()
+            .sortedByDescending { it.area }
+
+        val requestKeys = runCatching {
+            extChars.getAvailableCaptureRequestKeys(CameraExtensionCharacteristics.EXTENSION_BOKEH)
+        }.getOrDefault(emptySet())
+
+        val largestJpeg = jpegSizes.firstOrNull()?.toAndroidSize()
+        val latencyMaxMs = if (largestJpeg != null) {
+            runCatching {
+                extChars.getEstimatedCaptureLatencyRangeMillis(
+                    CameraExtensionCharacteristics.EXTENSION_BOKEH,
+                    largestJpeg,
+                    ImageFormat.JPEG,
+                )?.upper ?: 0L
+            }.getOrDefault(0L)
+        } else {
+            0L
+        }
+
+        return PortraitBokehCapabilities(
+            supportsExtensionBokeh = (holderSizes.isNotEmpty() || surfaceTextureSizes.isNotEmpty()) &&
+                jpegSizes.isNotEmpty(),
+            supportsExtensionStrength = CaptureRequest.EXTENSION_STRENGTH in requestKeys,
+            extensionPreviewSizes = holderSizes,
+            extensionSurfaceTextureSizes = surfaceTextureSizes,
+            extensionJpegSizes = jpegSizes,
+            supportsZoomInExtension = CaptureRequest.CONTROL_ZOOM_RATIO in requestKeys,
+            supportsTapFocusInExtension = CaptureRequest.CONTROL_AF_REGIONS in requestKeys &&
+                CaptureRequest.CONTROL_AF_TRIGGER in requestKeys,
+            supportsFlashInExtension = CaptureRequest.CONTROL_AE_MODE in requestKeys,
+            estimatedCaptureLatencyMaxMs = latencyMaxMs,
+            supportsFaceDetection = supportsFaceDetection,
+            maxFaceCount = maxFaceCount,
+            supportsDepthOutput = supportsDepthOutput,
         )
     }
 

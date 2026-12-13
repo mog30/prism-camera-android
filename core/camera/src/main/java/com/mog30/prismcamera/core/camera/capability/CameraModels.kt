@@ -76,6 +76,7 @@ data class LogicalCameraInfo(
     val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
     val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
     val opticalIntrinsics: CameraOpticalIntrinsics = CameraOpticalIntrinsics.DEFAULT,
+    val portraitCapabilities: PortraitBokehCapabilities = PortraitBokehCapabilities.FALLBACK_ONLY,
 )
 
 data class CameraInventory(

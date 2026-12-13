@@ -11,6 +11,9 @@ import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
 import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.PortraitBackend
+import com.mog30.prismcamera.core.camera.capability.PortraitBokehCapabilities
+import com.mog30.prismcamera.core.camera.capability.PortraitCapabilityResolver
 import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
 import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
 import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
@@ -21,9 +24,14 @@ import com.mog30.prismcamera.core.camera.capture.ProVideoCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.FlashMode
+import com.mog30.prismcamera.core.camera.request.PortraitFocusMask
 import com.mog30.prismcamera.core.camera.request.ProCameraSettings
 import com.mog30.prismcamera.core.camera.session.CameraSessionState
 import com.mog30.prismcamera.core.camera.session.PrismCameraController
+import com.mog30.prismcamera.core.gl.lut.BuiltInLutLibrary
+import com.mog30.prismcamera.core.gl.lut.LutFilterSpec
+import com.mog30.prismcamera.core.gl.lut.LutPhotoPostProcessor
+import com.mog30.prismcamera.core.gl.lut.LutPresetId
 import com.mog30.prismcamera.core.gl.pipeline.CameraGlPipeline
 import com.mog30.prismcamera.core.sensors.engine.CameraMotionSensorEngine
 import kotlinx.coroutines.Job
@@ -44,13 +52,16 @@ import java.util.concurrent.atomic.AtomicLong
 private data class LocalViewfinderState(
     val hasCameraPermission: Boolean = false,
     val hasAudioPermission: Boolean = false,
+    val activeLutFilter: LutFilterSpec = LutFilterSpec.NONE,
+    val isLutPanelExpanded: Boolean = false,
     val focusIndicator: FocusIndicatorState? = null,
     val statusMessage: String? = null,
 )
 
 /**
  * Presentation ViewModel for the viewfinder screen. Contains zero Camera2 API calls; delegates all
- * hardware discovery, session lifecycle, photo capture, Pro Video, and Slow-Mo strictly to `:core:camera`.
+ * hardware discovery, session lifecycle, photo capture, Pro Video, Slow-Mo, Portrait Bokeh, and
+ * Live 3D LUT processing strictly to `:core:camera`, `:core:sensors`, and `:core:gl`.
  */
 class ViewfinderViewModel(
     private val cameraController: PrismCameraController,
@@ -58,6 +69,7 @@ class ViewfinderViewModel(
     private val videoCaptureEngine: ProVideoCaptureEngine,
     private val sensorEngine: CameraMotionSensorEngine,
     private val glPipeline: CameraGlPipeline,
+    private val photoPostProcessor: LutPhotoPostProcessor,
 ) : ViewModel() {
 
     private val localState = MutableStateFlow(LocalViewfinderState())
@@ -70,25 +82,46 @@ class ViewfinderViewModel(
     private var displayPreviewSize: CameraSize = CameraSize(1920, 1440)
     private var displaySurfaceWidth: Int = 0
     private var displaySurfaceHeight: Int = 0
+    private var preferredPortraitVideo: Boolean = false
 
     @Volatile
     private var isGlPipelineActive: Boolean = false
+
+    @Volatile
+    private var isCameraResumed: Boolean = false
 
     init {
         viewModelScope.launch {
             cameraController.sessionState.collect { sessionState ->
                 val streaming = sessionState as? CameraSessionState.Streaming ?: return@collect
                 if (isGlPipelineActive) {
-                    sensorEngine.updateCameraGeometry(
-                        sensorOrientationDegrees = streaming.sensorOrientation,
-                        isFrontFacing = streaming.logicalCamera.facing == LensFacing.FRONT,
-                    )
+                    if (cameraController.isSuperSteadyEnabled.value) {
+                        sensorEngine.updateCameraGeometry(
+                            sensorOrientationDegrees = streaming.sensorOrientation,
+                            isFrontFacing = streaming.logicalCamera.facing == LensFacing.FRONT,
+                        )
+                    }
                     glPipeline.updateOpticalContext(
                         intrinsics = streaming.activeLens.opticalIntrinsics,
                         zoomRatio = streaming.zoomRatio,
                         stabilizationActive = cameraController.isSuperSteadyEnabled.value,
                     )
                     glPipeline.updateInputBufferSize(streaming.previewSize)
+                }
+            }
+        }
+
+        // If hardware EXTENSION_BOKEH falls back to GL_BOKEH_FALLBACK at runtime, spin up GL bokeh seamlessly.
+        viewModelScope.launch {
+            cameraController.activePortraitBackend.collect { backend ->
+                if (
+                    isCameraResumed &&
+                    backend == PortraitBackend.GL_BOKEH_FALLBACK &&
+                    !isGlPipelineActive
+                ) {
+                    pipelineMutex.withLock {
+                        reconcileGlPipelineLocked()
+                    }
                 }
             }
         }
@@ -110,11 +143,24 @@ class ViewfinderViewModel(
         )
     }
 
+    private val portraitStreams = combine(
+        cameraController.portraitBokehStrength,
+        cameraController.activePortraitBackend,
+        cameraController.portraitFocusMask,
+    ) { bokehStrength, backend, focusMask ->
+        PortraitStreamsSnapshot(
+            bokehStrength = bokehStrength,
+            backend = backend,
+            focusMask = focusMask,
+        )
+    }
+
     private val primaryCameraStreams = combine(
         cameraController.inventory,
         cameraController.sessionState,
         settingsStreams,
-    ) { inventory, sessionState, settings ->
+        portraitStreams,
+    ) { inventory, sessionState, settings, portrait ->
         PrimaryCameraStreams(
             inventory = inventory,
             sessionState = sessionState,
@@ -123,6 +169,7 @@ class ViewfinderViewModel(
             proSettings = settings.proSettings,
             slowMotionSettings = settings.slowMotionSettings,
             isSuperSteadyEnabled = settings.isSuperSteadyEnabled,
+            portrait = portrait,
         )
     }
 
@@ -165,6 +212,7 @@ class ViewfinderViewModel(
 
         val availableModes = buildList {
             add(CameraMode.PHOTO)
+            add(CameraMode.PORTRAIT)
             add(CameraMode.PRO_PHOTO)
             add(CameraMode.PRO_VIDEO)
             if (inventory?.supportsHighSpeedVideo == true) {
@@ -172,29 +220,59 @@ class ViewfinderViewModel(
             }
         }
 
-        val selectedMode = CameraMode.entries.firstOrNull { it.sessionMode == camera.sessionMode }
-            ?: CameraMode.PHOTO
+        val selectedMode = when (camera.sessionMode) {
+            CaptureSessionMode.AUTO_PHOTO -> CameraMode.PHOTO
+            CaptureSessionMode.PORTRAIT_PHOTO, CaptureSessionMode.PORTRAIT_VIDEO -> CameraMode.PORTRAIT
+            CaptureSessionMode.PRO_PHOTO -> CameraMode.PRO_PHOTO
+            CaptureSessionMode.PRO_VIDEO -> CameraMode.PRO_VIDEO
+            CaptureSessionMode.SLOW_MOTION -> CameraMode.SLOW_MOTION
+        }
+
+        val isPortraitMode = selectedMode == CameraMode.PORTRAIT
+        val isPortraitVideo = camera.sessionMode == CaptureSessionMode.PORTRAIT_VIDEO
+        val isSlowMoMode = selectedMode == CameraMode.SLOW_MOTION
+        val isVideoMode = selectedMode == CameraMode.PRO_VIDEO
 
         val effectiveHighRes = if (activeLogical != null && activeLens != null) {
             UltraHighResFilter.effectiveCapabilities(activeLogical, activeLens)
         } else {
             UltraHighResCapabilities.UNSUPPORTED
         }
-        val isSlowMoMode = selectedMode == CameraMode.SLOW_MOTION
-        val isVideoMode = selectedMode == CameraMode.PRO_VIDEO
         val isHighResAvailable = when {
-            isSlowMoMode -> false
+            isSlowMoMode || isPortraitMode -> false
             isVideoMode -> effectiveHighRes.supportsHighResVideo
             else -> effectiveHighRes.supportsHighResPhoto
         }
         val isHighResEnabled = isHighResAvailable && camera.proSettings.isHighResEnabled
         val highResBadgeLabel = when {
-            isSlowMoMode -> null
+            isSlowMoMode || isPortraitMode -> null
             isVideoMode -> effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
             else -> effectiveHighRes.primaryPhotoBadgeLabel
         }
         val isSuperSteadyAvailable = isVideoMode && sensorEngine.isGyroscopeAvailable
         val isSuperSteadyEnabled = isSuperSteadyAvailable && camera.isSuperSteadyEnabled
+
+        val resolvedPortraitConfig = if (isPortraitMode) {
+            PortraitCapabilityResolver.resolve(
+                mode = camera.sessionMode,
+                capabilities = activeLogical?.portraitCapabilities ?: PortraitBokehCapabilities.FALLBACK_ONLY,
+                bokehStrength = camera.portrait.bokehStrength,
+                useSurfaceTexturePreview = local.activeLutFilter.isActive,
+            )
+        } else {
+            null
+        }
+        val effectivePortraitBackend = if (isPortraitMode) {
+            camera.portrait.backend ?: resolvedPortraitConfig?.backend
+        } else {
+            null
+        }
+        val supportsPortraitStrengthControl = when (effectivePortraitBackend) {
+            PortraitBackend.HARDWARE_EXTENSION_BOKEH ->
+                activeLogical?.portraitCapabilities?.supportsExtensionStrength == true
+            PortraitBackend.GL_BOKEH_FALLBACK -> true
+            null -> true
+        }
 
         val highSpeedCapabilities = if (activeLogical != null && activeLens != null) {
             HighSpeedFilter.effectiveCapabilities(activeLogical, activeLens)
@@ -207,12 +285,19 @@ class ViewfinderViewModel(
             null
         }
 
+        val usesGlPreview = !isSlowMoMode && (
+            isSuperSteadyEnabled ||
+                local.activeLutFilter.isActive ||
+                effectivePortraitBackend == PortraitBackend.GL_BOKEH_FALLBACK
+            )
+
         val resolvedPreviewSize = if (activeLogical != null && activeLens != null) {
             cameraController.resolvePreviewSizeForMode(
                 logicalCamera = activeLogical,
                 activeLens = activeLens,
                 mode = camera.sessionMode,
                 slowMotionSettings = camera.slowMotionSettings,
+                useSurfaceTexturePreview = usesGlPreview,
             )
         } else {
             streaming?.previewSize ?: CameraSize(1920, 1440)
@@ -231,6 +316,14 @@ class ViewfinderViewModel(
             sessionState = camera.sessionState,
             availableModes = availableModes,
             selectedMode = selectedMode,
+            isPortraitVideo = isPortraitVideo,
+            portraitBokehStrength = camera.portrait.bokehStrength,
+            portraitBackend = effectivePortraitBackend,
+            portraitHasDetectedFace = isPortraitMode && camera.portrait.focusMask.hasDetectedFace,
+            supportsPortraitStrengthControl = supportsPortraitStrengthControl,
+            activeLutFilter = if (isSlowMoMode) LutFilterSpec.NONE else local.activeLutFilter,
+            availableLutPresets = BuiltInLutLibrary.presets,
+            isLutPanelExpanded = !isSlowMoMode && local.isLutPanelExpanded,
             activeFacing = activeFacing,
             availableLenses = availableLenses,
             activeLens = activeLens,
@@ -281,10 +374,12 @@ class ViewfinderViewModel(
 
     fun onResume() {
         if (!localState.value.hasCameraPermission) return
+        isCameraResumed = true
         startCameraPipeline()
     }
 
     fun onPause() {
+        isCameraResumed = false
         viewModelScope.launch {
             withContext(NonCancellable) {
                 pipelineMutex.withLock {
@@ -292,6 +387,7 @@ class ViewfinderViewModel(
                         videoCaptureEngine.stopIfRecording()
                     }
                     videoCaptureEngine.setExternalSurfaceRouter(null)
+                    captureEngine.setPhotoPostProcessor(null)
                     cameraController.closeAndAwait()
                     glPipeline.stopAndRelease()
                     isGlPipelineActive = false
@@ -371,18 +467,79 @@ class ViewfinderViewModel(
 
     fun onSelectMode(mode: CameraMode) {
         if (videoCaptureEngine.isRecordingOrBusy) return
-        if (isGlPipelineActive && mode != CameraMode.PRO_VIDEO) {
-            viewModelScope.launch {
-                pipelineMutex.withLock {
-                    if (isGlPipelineActive) {
-                        deactivateSuperSteadyLocked(reattachDirectSurface = true)
-                    }
-                    cameraController.setSessionMode(mode.sessionMode)
-                }
-            }
+        val targetSessionMode = if (mode == CameraMode.PORTRAIT && preferredPortraitVideo) {
+            CaptureSessionMode.PORTRAIT_VIDEO
         } else {
-            cameraController.setSessionMode(mode.sessionMode)
+            mode.sessionMode
         }
+        if (mode == CameraMode.SLOW_MOTION) {
+            localState.update { it.copy(isLutPanelExpanded = false) }
+        }
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                cameraController.setSessionMode(targetSessionMode)
+                reconcileGlPipelineLocked(overrideMode = targetSessionMode)
+            }
+        }
+    }
+
+    fun onSetPortraitVideo(isVideo: Boolean) {
+        if (videoCaptureEngine.isRecordingOrBusy || captureEngine.isCapturing.value) return
+        preferredPortraitVideo = isVideo
+        val targetMode = if (isVideo) {
+            CaptureSessionMode.PORTRAIT_VIDEO
+        } else {
+            CaptureSessionMode.PORTRAIT_PHOTO
+        }
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                cameraController.setSessionMode(targetMode)
+                reconcileGlPipelineLocked(overrideMode = targetMode)
+            }
+        }
+    }
+
+    fun onSetPortraitBokehStrength(strength: Float) {
+        val clamped = strength.coerceIn(0f, 1f)
+        cameraController.setPortraitBokehStrength(clamped)
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                val mode = cameraController.sessionMode.value
+                val backend = resolvePortraitBackend(mode)
+                val swBokehActive = mode == CaptureSessionMode.PORTRAIT_VIDEO ||
+                    (mode == CaptureSessionMode.PORTRAIT_PHOTO && backend == PortraitBackend.GL_BOKEH_FALLBACK)
+                glPipeline.setPortraitBokeh(enabled = swBokehActive, strength = clamped)
+                photoPostProcessor.setPortraitBokeh(
+                    enabled = mode == CaptureSessionMode.PORTRAIT_PHOTO && backend == PortraitBackend.GL_BOKEH_FALLBACK,
+                    strength = clamped,
+                )
+            }
+        }
+    }
+
+    fun onToggleLutPanel() {
+        if (!uiState.value.isLutAvailable) return
+        localState.update { it.copy(isLutPanelExpanded = !it.isLutPanelExpanded) }
+    }
+
+    fun onSelectLutPreset(presetId: LutPresetId) {
+        if (!uiState.value.isLutAvailable || videoCaptureEngine.isRecordingOrBusy) return
+        val next = localState.value.activeLutFilter.copy(presetId = presetId)
+        localState.update { it.copy(activeLutFilter = next) }
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                reconcileGlPipelineLocked()
+            }
+        }
+    }
+
+    fun onSetLutIntensity(intensity: Float) {
+        if (!uiState.value.isLutAvailable) return
+        val clamped = intensity.coerceIn(0f, 1f)
+        val next = localState.value.activeLutFilter.copy(intensity = clamped)
+        localState.update { it.copy(activeLutFilter = next) }
+        glPipeline.setLutFilter(next)
+        photoPostProcessor.setLutFilter(next)
     }
 
     fun onToggleSuperSteady() {
@@ -393,11 +550,8 @@ class ViewfinderViewModel(
         val enable = !state.isSuperSteadyEnabled
         viewModelScope.launch {
             pipelineMutex.withLock {
-                if (enable) {
-                    activateSuperSteadyLocked()
-                } else {
-                    deactivateSuperSteadyLocked(reattachDirectSurface = true)
-                }
+                cameraController.setSuperSteadyEnabled(enable)
+                reconcileGlPipelineLocked(overrideSuperSteady = enable)
             }
         }
     }
@@ -521,6 +675,7 @@ class ViewfinderViewModel(
     override fun onCleared() {
         super.onCleared()
         videoCaptureEngine.setExternalSurfaceRouter(null)
+        captureEngine.setPhotoPostProcessor(null)
         glPipeline.stopAndRelease()
         isGlPipelineActive = false
         sensorEngine.stop()
@@ -534,16 +689,8 @@ class ViewfinderViewModel(
                 runCatching {
                     cameraController.loadInventory()
                     captureEngine.attach()
-                    val shouldResumeSuperSteady = cameraController.isSuperSteadyEnabled.value &&
-                        cameraController.sessionMode.value == CaptureSessionMode.PRO_VIDEO &&
-                        sensorEngine.isGyroscopeAvailable
-                    if (shouldResumeSuperSteady) {
-                        activateSuperSteadyLocked()
-                    } else {
-                        displaySurface?.takeIf(Surface::isValid)?.let { surf ->
-                            cameraController.attachPreviewSurface(surf, displayPreviewSize)
-                        }
-                    }
+                    captureEngine.setPhotoPostProcessor(photoPostProcessor)
+                    reconcileGlPipelineLocked(reattachDirectWhenInactive = true)
                     cameraController.openCamera()
                     captureEngine.refreshLatestGalleryUri()
                 }.onFailure { error ->
@@ -553,58 +700,119 @@ class ViewfinderViewModel(
         }
     }
 
-    private suspend fun activateSuperSteadyLocked() {
+    private fun resolvePortraitBackend(mode: CaptureSessionMode): PortraitBackend? {
+        if (mode != CaptureSessionMode.PORTRAIT_PHOTO && mode != CaptureSessionMode.PORTRAIT_VIDEO) {
+            return null
+        }
+        val activeBackend = cameraController.activePortraitBackend.value
+        if (activeBackend != null) return activeBackend
+
         val streaming = cameraController.sessionState.value as? CameraSessionState.Streaming
-        val ui = uiState.value
-        val sensorOrientation = streaming?.sensorOrientation ?: ui.sensorOrientation
-        val isFrontFacing = (streaming?.logicalCamera?.facing ?: ui.activeFacing) == LensFacing.FRONT
-        val intrinsics = streaming?.activeLens?.opticalIntrinsics
-            ?: ui.activeLens?.opticalIntrinsics
-            ?: CameraOpticalIntrinsics.DEFAULT
-        val zoomRatio = streaming?.zoomRatio ?: ui.zoomRatio
-        val previewSize = streaming?.previewSize ?: ui.previewSize
-
-        val started = sensorEngine.start(
-            sensorOrientationDegrees = sensorOrientation,
-            isFrontFacing = isFrontFacing,
-        )
-        if (!started) {
-            showTransientStatus("Gyroscope unavailable for Super-Steady")
-            return
-        }
-
-        if (!isGlPipelineActive) {
-            cameraController.detachPreviewSurfaceAndAwait(displaySurface)
-        }
-
-        cameraController.setSuperSteadyEnabled(true)
-        glPipeline.updateOpticalContext(
-            intrinsics = intrinsics,
-            zoomRatio = zoomRatio,
-            stabilizationActive = true,
-        )
-        isGlPipelineActive = true
-        videoCaptureEngine.setExternalSurfaceRouter(glPipeline)
-        glPipeline.start(previewSize) { glInputSurface, size ->
-            cameraController.attachPreviewSurface(glInputSurface, size)
-        }
-        displaySurface?.takeIf(Surface::isValid)?.let { surf ->
-            val width = displaySurfaceWidth.takeIf { it > 0 } ?: previewSize.width
-            val height = displaySurfaceHeight.takeIf { it > 0 } ?: previewSize.height
-            glPipeline.setDisplaySurface(surf, width, height)
-        }
+        val logical = streaming?.logicalCamera
+            ?: cameraController.inventory.value?.primaryBackCamera
+            ?: cameraController.inventory.value?.primaryFrontCamera
+        return PortraitCapabilityResolver.resolve(
+            mode = mode,
+            capabilities = logical?.portraitCapabilities ?: PortraitBokehCapabilities.FALLBACK_ONLY,
+            bokehStrength = cameraController.portraitBokehStrength.value,
+            useSurfaceTexturePreview = localState.value.activeLutFilter.isActive,
+        ).backend
     }
 
-    private suspend fun deactivateSuperSteadyLocked(reattachDirectSurface: Boolean) {
-        videoCaptureEngine.setExternalSurfaceRouter(null)
-        cameraController.setSuperSteadyEnabled(false)
-        cameraController.detachPreviewSurfaceAndAwait()
-        glPipeline.stopAndRelease()
-        isGlPipelineActive = false
-        sensorEngine.stop()
-        if (reattachDirectSurface) {
-            displaySurface?.takeIf(Surface::isValid)?.let { surf ->
-                cameraController.attachPreviewSurface(surf, displayPreviewSize)
+    private suspend fun reconcileGlPipelineLocked(
+        overrideMode: CaptureSessionMode? = null,
+        overrideSuperSteady: Boolean? = null,
+        reattachDirectWhenInactive: Boolean = false,
+    ) {
+        val mode = overrideMode ?: cameraController.sessionMode.value
+        val streaming = cameraController.sessionState.value as? CameraSessionState.Streaming
+        val ui = uiState.value
+
+        var superSteadyActive = (overrideSuperSteady ?: cameraController.isSuperSteadyEnabled.value) &&
+            mode == CaptureSessionMode.PRO_VIDEO &&
+            sensorEngine.isGyroscopeAvailable
+
+        val lutFilter = localState.value.activeLutFilter
+        val lutActive = mode != CaptureSessionMode.SLOW_MOTION && lutFilter.isActive
+
+        val portraitBackend = resolvePortraitBackend(mode)
+        val bokehStrength = cameraController.portraitBokehStrength.value
+        val swPortraitBokehActive = mode == CaptureSessionMode.PORTRAIT_VIDEO ||
+            (mode == CaptureSessionMode.PORTRAIT_PHOTO && portraitBackend == PortraitBackend.GL_BOKEH_FALLBACK)
+
+        if (superSteadyActive) {
+            val sensorOrientation = streaming?.sensorOrientation ?: ui.sensorOrientation
+            val isFrontFacing = (streaming?.logicalCamera?.facing ?: ui.activeFacing) == LensFacing.FRONT
+            val started = sensorEngine.start(
+                sensorOrientationDegrees = sensorOrientation,
+                isFrontFacing = isFrontFacing,
+            )
+            if (!started) {
+                superSteadyActive = false
+                cameraController.setSuperSteadyEnabled(false)
+                showTransientStatus("Gyroscope unavailable for Super-Steady")
+            }
+        } else {
+            sensorEngine.stop()
+        }
+
+        // Keep JPEG post-processor strictly synced with active LUT + software Portrait Photo bokeh.
+        photoPostProcessor.setLutFilter(if (lutActive) lutFilter else LutFilterSpec.NONE)
+        photoPostProcessor.setPortraitBokeh(
+            enabled = mode == CaptureSessionMode.PORTRAIT_PHOTO &&
+                portraitBackend == PortraitBackend.GL_BOKEH_FALLBACK,
+            strength = bokehStrength,
+        )
+
+        val needsGlPipeline = mode != CaptureSessionMode.SLOW_MOTION &&
+            (superSteadyActive || lutActive || swPortraitBokehActive)
+
+        if (needsGlPipeline) {
+            val intrinsics = streaming?.activeLens?.opticalIntrinsics
+                ?: ui.activeLens?.opticalIntrinsics
+                ?: CameraOpticalIntrinsics.DEFAULT
+            val zoomRatio = streaming?.zoomRatio ?: ui.zoomRatio
+            val previewSize = streaming?.previewSize ?: ui.previewSize
+
+            val wasActive = isGlPipelineActive
+            if (!wasActive) {
+                cameraController.detachPreviewSurfaceAndAwait(displaySurface)
+            }
+
+            glPipeline.updateOpticalContext(
+                intrinsics = intrinsics,
+                zoomRatio = zoomRatio,
+                stabilizationActive = superSteadyActive,
+            )
+            glPipeline.setLutFilter(if (lutActive) lutFilter else LutFilterSpec.NONE)
+            glPipeline.setPortraitBokeh(enabled = swPortraitBokehActive, strength = bokehStrength)
+
+            isGlPipelineActive = true
+            videoCaptureEngine.setExternalSurfaceRouter(glPipeline)
+            if (!wasActive) {
+                glPipeline.start(previewSize) { glInputSurface, size ->
+                    cameraController.attachPreviewSurface(glInputSurface, size)
+                }
+                displaySurface?.takeIf(Surface::isValid)?.let { surf ->
+                    val width = displaySurfaceWidth.takeIf { it > 0 } ?: previewSize.width
+                    val height = displaySurfaceHeight.takeIf { it > 0 } ?: previewSize.height
+                    glPipeline.setDisplaySurface(surf, width, height)
+                }
+            } else {
+                glPipeline.updateInputBufferSize(previewSize)
+            }
+        } else {
+            val wasActive = isGlPipelineActive
+            if (wasActive) {
+                videoCaptureEngine.setExternalSurfaceRouter(null)
+                cameraController.detachPreviewSurfaceAndAwait()
+                glPipeline.stopAndRelease()
+                isGlPipelineActive = false
+            }
+            if (wasActive || reattachDirectWhenInactive) {
+                displaySurface?.takeIf(Surface::isValid)?.let { surf ->
+                    cameraController.attachPreviewSurface(surf, displayPreviewSize)
+                }
             }
         }
     }
@@ -628,6 +836,12 @@ class ViewfinderViewModel(
         val isSuperSteadyEnabled: Boolean,
     )
 
+    private data class PortraitStreamsSnapshot(
+        val bokehStrength: Float,
+        val backend: PortraitBackend?,
+        val focusMask: PortraitFocusMask,
+    )
+
     private data class PrimaryCameraStreams(
         val inventory: CameraInventory?,
         val sessionState: CameraSessionState,
@@ -636,6 +850,7 @@ class ViewfinderViewModel(
         val proSettings: ProCameraSettings,
         val slowMotionSettings: SlowMotionSettings,
         val isSuperSteadyEnabled: Boolean,
+        val portrait: PortraitStreamsSnapshot,
     )
 
     private data class CaptureStreamsSnapshot(

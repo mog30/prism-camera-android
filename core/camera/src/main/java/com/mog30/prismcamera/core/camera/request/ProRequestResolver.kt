@@ -70,6 +70,23 @@ object ProRequestResolver {
             )
         }
 
+        if (mode == CaptureSessionMode.PORTRAIT_PHOTO) {
+            return ResolvedCaptureParams(
+                previewSensorPixelMode = SensorPixelMode.DEFAULT,
+                captureSensorPixelMode = SensorPixelMode.DEFAULT,
+            )
+        }
+
+        if (mode == CaptureSessionMode.PORTRAIT_VIDEO) {
+            val defaultFps = capabilities.defaultVideoProfile()?.bestFpsRangeFor(DEFAULT_VIDEO_TARGET_FPS)
+            return ResolvedCaptureParams(
+                isVideoMode = true,
+                targetFpsRange = defaultFps,
+                previewSensorPixelMode = SensorPixelMode.DEFAULT,
+                captureSensorPixelMode = SensorPixelMode.DEFAULT,
+            )
+        }
+
         val isVideoMode = mode == CaptureSessionMode.PRO_VIDEO
         val highResPhotoActive = !isVideoMode && settings.isHighResEnabled && ultraHighRes.supportsHighResPhoto
         val highResVideoActive = isVideoMode && settings.isHighResEnabled && ultraHighRes.supportsHighResVideo
