@@ -69,7 +69,7 @@ class AutoPhotoCaptureEngine(
     private var jpegReaderSize: CameraSize? = null
 
     private val surfaceProvider = SessionSurfaceProvider { logical, lens, aspectRatio, sessionMode, proSettings ->
-        if (sessionMode == CaptureSessionMode.PRO_VIDEO) {
+        if (sessionMode == CaptureSessionMode.PRO_VIDEO || sessionMode == CaptureSessionMode.SLOW_MOTION) {
             closeImageReaderLocked()
             return@SessionSurfaceProvider emptyList()
         }

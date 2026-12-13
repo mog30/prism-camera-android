@@ -36,9 +36,10 @@ class MediaStoreVideoSaver(
     private val contentResolver: ContentResolver,
 ) {
     suspend fun createPendingVideo(
+        isSlowMotion: Boolean = false,
         timestampMillis: Long = System.currentTimeMillis(),
     ): PendingVideoEntry = withContext(Dispatchers.IO) {
-        val displayName = buildDisplayName(timestampMillis)
+        val displayName = buildDisplayName(isSlowMotion, timestampMillis)
         val contentValues = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Video.Media.MIME_TYPE, MIME_TYPE_MP4)
@@ -116,9 +117,10 @@ class MediaStoreVideoSaver(
         }.getOrNull()
     }
 
-    private fun buildDisplayName(timestampMillis: Long): String {
+    private fun buildDisplayName(isSlowMotion: Boolean, timestampMillis: Long): String {
         val formatter = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
-        return "PRISM_VID_${formatter.format(Date(timestampMillis))}.mp4"
+        val prefix = if (isSlowMotion) "PRISM_SLO" else "PRISM_VID"
+        return "${prefix}_${formatter.format(Date(timestampMillis))}.mp4"
     }
 
     companion object {

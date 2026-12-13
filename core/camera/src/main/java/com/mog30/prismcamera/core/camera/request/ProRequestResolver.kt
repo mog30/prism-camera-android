@@ -1,6 +1,7 @@
 package com.mog30.prismcamera.core.camera.request
 
 import com.mog30.prismcamera.core.camera.capability.ProCapabilities
+import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 
@@ -11,6 +12,7 @@ import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
  */
 data class ResolvedCaptureParams(
     val isVideoMode: Boolean = false,
+    val isHighSpeedMode: Boolean = false,
     val useManualAe: Boolean = false,
     val manualIso: Int? = null,
     val manualExposureTimeNs: Long? = null,
@@ -47,7 +49,24 @@ object ProRequestResolver {
         capabilities: ProCapabilities,
         telemetry: LiveCameraTelemetry = LiveCameraTelemetry(),
         ultraHighRes: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
+        slowMotionConfig: ResolvedSlowMotionConfig? = null,
+        isRecordingActive: Boolean = false,
     ): ResolvedCaptureParams {
+        if (mode == CaptureSessionMode.SLOW_MOTION) {
+            val hsFpsRange = if (isRecordingActive) {
+                slowMotionConfig?.recordFpsRange
+            } else {
+                slowMotionConfig?.previewFpsRange
+            }
+            return ResolvedCaptureParams(
+                isVideoMode = true,
+                isHighSpeedMode = true,
+                targetFpsRange = hsFpsRange,
+                previewSensorPixelMode = SensorPixelMode.DEFAULT,
+                captureSensorPixelMode = SensorPixelMode.DEFAULT,
+            )
+        }
+
         val isVideoMode = mode == CaptureSessionMode.PRO_VIDEO
         val highResPhotoActive = !isVideoMode && settings.isHighResEnabled && ultraHighRes.supportsHighResPhoto
         val highResVideoActive = isVideoMode && settings.isHighResEnabled && ultraHighRes.supportsHighResVideo

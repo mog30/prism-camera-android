@@ -3,8 +3,11 @@ package com.mog30.prismcamera.feature.viewfinder
 import android.net.Uri
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HardwareLevel
+import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
+import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.FlashMode
@@ -17,6 +20,7 @@ enum class CameraMode(
     PHOTO("Photo", CaptureSessionMode.AUTO_PHOTO),
     PRO_PHOTO("Pro", CaptureSessionMode.PRO_PHOTO),
     PRO_VIDEO("Pro Video", CaptureSessionMode.PRO_VIDEO),
+    SLOW_MOTION("Slow-Mo", CaptureSessionMode.SLOW_MOTION),
 }
 
 data class FocusIndicatorState(
@@ -29,6 +33,11 @@ data class ViewfinderUiState(
     val hasCameraPermission: Boolean = false,
     val hasAudioPermission: Boolean = false,
     val sessionState: CameraSessionState = CameraSessionState.Closed,
+    val availableModes: List<CameraMode> = listOf(
+        CameraMode.PHOTO,
+        CameraMode.PRO_PHOTO,
+        CameraMode.PRO_VIDEO,
+    ),
     val selectedMode: CameraMode = CameraMode.PHOTO,
     val activeFacing: LensFacing = LensFacing.BACK,
     val availableLenses: List<PhysicalLensInfo> = emptyList(),
@@ -43,6 +52,9 @@ data class ViewfinderUiState(
     val isHighResAvailable: Boolean = false,
     val isHighResEnabled: Boolean = false,
     val highResBadgeLabel: String? = null,
+    val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
+    val slowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT,
+    val resolvedSlowMotion: ResolvedSlowMotionConfig? = null,
     val isCapturing: Boolean = false,
     val recordingState: VideoRecordingState = VideoRecordingState.Idle,
     val latestMediaUri: Uri? = null,
@@ -56,6 +68,12 @@ data class ViewfinderUiState(
 
     val isVideoMode: Boolean
         get() = selectedMode == CameraMode.PRO_VIDEO
+
+    val isSlowMotionMode: Boolean
+        get() = selectedMode == CameraMode.SLOW_MOTION
+
+    val isVideoLikeMode: Boolean
+        get() = selectedMode == CameraMode.PRO_VIDEO || selectedMode == CameraMode.SLOW_MOTION
 
     val isRecordingVideo: Boolean
         get() = recordingState is VideoRecordingState.Recording

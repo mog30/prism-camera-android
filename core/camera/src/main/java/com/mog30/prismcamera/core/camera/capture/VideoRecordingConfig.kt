@@ -1,9 +1,11 @@
 package com.mog30.prismcamera.core.camera.capture
 
 import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
+import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.request.ProCameraSettings
 import kotlin.math.roundToInt
@@ -21,6 +23,9 @@ data class VideoRecordingSpec(
     val orientationHintDegrees: Int,
     val recordAudio: Boolean,
     val sensorPixelMode: SensorPixelMode = SensorPixelMode.DEFAULT,
+    val playbackFps: Int = targetFps,
+    val isSlowMotion: Boolean = false,
+    val slowdownLabel: String? = null,
     val audioBitrateBps: Int = DEFAULT_AUDIO_BITRATE_BPS,
     val audioSampleRateHz: Int = DEFAULT_AUDIO_SAMPLE_RATE_HZ,
 ) {
@@ -108,6 +113,43 @@ object VideoRecordingConfigCalculator {
             } else {
                 SensorPixelMode.DEFAULT
             },
+        )
+    }
+
+    /**
+     * Builds a constrained high-speed Slow-Mo [VideoRecordingSpec] (1/4x or 1/8x) strictly from
+     * HAL-reported [android.hardware.camera2.params.StreamConfigurationMap.getHighSpeedVideoSizes].
+     * Slow-Mo always records without audio and encodes at [playbackFps] with sensor capture rate
+     * [targetFps] so playback slows smoothly in any standard media player.
+     */
+    fun buildSlowMotionSpec(
+        logicalCamera: LogicalCameraInfo,
+        slowMotionSettings: SlowMotionSettings,
+        deviceClockwiseDegrees: Int,
+        activeLens: PhysicalLensInfo = logicalCamera.defaultLens,
+    ): VideoRecordingSpec? {
+        val hsCaps = HighSpeedFilter.effectiveCapabilities(logicalCamera, activeLens)
+        val resolved = HighSpeedFilter.resolveConfig(slowMotionSettings, hsCaps) ?: return null
+
+        val codec = selectCodec(resolved.size)
+        val bitrate = computeBitrateBps(resolved.size, resolved.captureFps, codec)
+        val orientationHint = OrientationCalculator.computeJpegOrientation(
+            sensorOrientationDegrees = logicalCamera.sensorOrientation,
+            deviceClockwiseDegrees = deviceClockwiseDegrees,
+            facing = logicalCamera.facing,
+        )
+
+        return VideoRecordingSpec(
+            size = resolved.size,
+            targetFps = resolved.captureFps,
+            videoBitrateBps = bitrate,
+            codec = codec,
+            orientationHintDegrees = orientationHint,
+            recordAudio = false,
+            sensorPixelMode = SensorPixelMode.DEFAULT,
+            playbackFps = resolved.playbackFps,
+            isSlowMotion = true,
+            slowdownLabel = resolved.ratio.label,
         )
     }
 }

@@ -2,11 +2,16 @@ package com.mog30.prismcamera.core.camera.capture
 
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HardwareLevel
+import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
+import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
 import com.mog30.prismcamera.core.camera.capability.ProCapabilities
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
+import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
+import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
+import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 import com.mog30.prismcamera.core.camera.capability.VideoSizeProfile
 import com.mog30.prismcamera.core.camera.request.ProCameraSettings
@@ -113,9 +118,43 @@ class VideoRecordingConfigTest {
         assertEquals(SensorPixelMode.MAXIMUM_RESOLUTION, spec.sensorPixelMode)
     }
 
+    @Test
+    fun buildSlowMotionSpec_configuresEighthXWithoutAudioAndWithPlaybackSlowdown() {
+        val fhd = CameraSize(1920, 1080)
+        val hd = CameraSize(1280, 720)
+        val hsCaps = HighSpeedCapabilities(
+            isSupported = true,
+            profiles = HighSpeedFilter.buildProfiles(
+                listOf(
+                    fhd to listOf(30..120, 120..120),
+                    hd to listOf(30..240, 240..240),
+                ),
+            ),
+        )
+        val logical = stubLogicalCamera(profiles = emptyList(), highSpeed = hsCaps)
+
+        val spec = VideoRecordingConfigCalculator.buildSlowMotionSpec(
+            logicalCamera = logical,
+            slowMotionSettings = SlowMotionSettings(
+                ratio = SlowMotionRatio.EIGHTH_X,
+                fpsMode = SlowMotionFpsMode.AUTO,
+            ),
+            deviceClockwiseDegrees = 0,
+        )
+
+        assertNotNull(spec)
+        assertEquals(hd, spec!!.size)
+        assertEquals(240, spec.targetFps)
+        assertEquals(30, spec.playbackFps)
+        assertTrue(spec.isSlowMotion)
+        assertFalse(spec.recordAudio)
+        assertEquals("1/8x", spec.slowdownLabel)
+    }
+
     private fun stubLogicalCamera(
         profiles: List<VideoSizeProfile>,
         ultraHighRes: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
+        highSpeed: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
     ): LogicalCameraInfo {
         val lens = PhysicalLensInfo(
             physicalCameraId = "0",
@@ -149,6 +188,7 @@ class VideoRecordingConfigTest {
             defaultLens = lens,
             proCapabilities = ProCapabilities(supportedVideoProfiles = profiles),
             ultraHighResCapabilities = ultraHighRes,
+            highSpeedCapabilities = highSpeed,
         )
     }
 }

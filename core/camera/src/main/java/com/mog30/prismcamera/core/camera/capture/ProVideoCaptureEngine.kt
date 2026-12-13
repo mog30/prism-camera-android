@@ -5,6 +5,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.SystemClock
 import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.session.ActiveSessionSnapshot
 import com.mog30.prismcamera.core.camera.session.AuxiliarySurfaceSpec
 import com.mog30.prismcamera.core.camera.session.PrismCameraController
@@ -32,6 +33,7 @@ sealed interface VideoRecordingState {
         val size: CameraSize,
         val targetFps: Int,
         val hasAudio: Boolean,
+        val slowdownLabel: String? = null,
     ) : VideoRecordingState
 
     data object Finalizing : VideoRecordingState
@@ -86,15 +88,24 @@ class ProVideoCaptureEngine(
             val snapshot = fetchActiveSessionSnapshot()
                 ?: throw IllegalStateException("Camera session is not streaming")
 
-            val spec = VideoRecordingConfigCalculator.buildSpec(
-                logicalCamera = snapshot.logicalCamera,
-                proSettings = snapshot.proSettings,
-                deviceClockwiseDegrees = deviceClockwiseDegrees,
-                recordAudio = recordAudio,
-                activeLens = snapshot.activeLens,
-            ) ?: throw IllegalStateException("No supported video profile reported by camera HAL")
+            val spec = if (snapshot.sessionMode == CaptureSessionMode.SLOW_MOTION) {
+                VideoRecordingConfigCalculator.buildSlowMotionSpec(
+                    logicalCamera = snapshot.logicalCamera,
+                    slowMotionSettings = snapshot.slowMotionSettings,
+                    deviceClockwiseDegrees = deviceClockwiseDegrees,
+                    activeLens = snapshot.activeLens,
+                ) ?: throw IllegalStateException("Slow-motion recording is not supported on this lens")
+            } else {
+                VideoRecordingConfigCalculator.buildSpec(
+                    logicalCamera = snapshot.logicalCamera,
+                    proSettings = snapshot.proSettings,
+                    deviceClockwiseDegrees = deviceClockwiseDegrees,
+                    recordAudio = recordAudio,
+                    activeLens = snapshot.activeLens,
+                ) ?: throw IllegalStateException("No supported video profile reported by camera HAL")
+            }
 
-            pendingEntry = mediaStoreVideoSaver.createPendingVideo()
+            pendingEntry = mediaStoreVideoSaver.createPendingVideo(isSlowMotion = spec.isSlowMotion)
             recorder = prepareMediaRecorder(spec, pendingEntry)
 
             val sessionReady = cameraController.configureRecordingTargets(
@@ -125,6 +136,7 @@ class ProVideoCaptureEngine(
                 size = spec.size,
                 targetFps = spec.targetFps,
                 hasAudio = spec.recordAudio,
+                slowdownLabel = spec.slowdownLabel,
             )
             startDurationTicker()
             Result.success(Unit)
@@ -233,8 +245,10 @@ class ProVideoCaptureEngine(
             }
             setVideoEncoder(videoEncoder)
             setVideoSize(spec.size.width, spec.size.height)
-            setVideoFrameRate(spec.targetFps)
-            setCaptureRate(spec.targetFps.toDouble())
+            setVideoFrameRate(spec.playbackFps)
+            if (spec.isSlowMotion) {
+                setCaptureRate(spec.targetFps.toDouble())
+            }
             setVideoEncodingBitRate(spec.videoBitrateBps)
             setOrientationHint(spec.orientationHintDegrees)
 

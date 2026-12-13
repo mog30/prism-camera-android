@@ -6,8 +6,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mog30.prismcamera.core.camera.capability.CameraInventory
 import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
+import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
+import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
+import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.capture.AutoPhotoCaptureEngine
@@ -40,7 +45,7 @@ private data class LocalViewfinderState(
 
 /**
  * Presentation ViewModel for the viewfinder screen. Contains zero Camera2 API calls; delegates all
- * hardware discovery, session lifecycle, photo capture, and video recording strictly to `:core:camera`.
+ * hardware discovery, session lifecycle, photo capture, Pro Video, and Slow-Mo strictly to `:core:camera`.
  */
 class ViewfinderViewModel(
     private val cameraController: PrismCameraController,
@@ -53,19 +58,32 @@ class ViewfinderViewModel(
     private var focusClearJob: Job? = null
     private var statusClearJob: Job? = null
 
-    private val primaryCameraStreams = combine(
-        cameraController.inventory,
-        cameraController.sessionState,
+    private val settingsStreams = combine(
         cameraController.sessionMode,
         cameraController.flashMode,
         cameraController.proSettings,
-    ) { inventory, sessionState, sessionMode, flashMode, proSettings ->
-        PrimaryCameraStreams(
-            inventory = inventory,
-            sessionState = sessionState,
+        cameraController.slowMotionSettings,
+    ) { sessionMode, flashMode, proSettings, slowMotionSettings ->
+        CameraSettingsStreams(
             sessionMode = sessionMode,
             flashMode = flashMode,
             proSettings = proSettings,
+            slowMotionSettings = slowMotionSettings,
+        )
+    }
+
+    private val primaryCameraStreams = combine(
+        cameraController.inventory,
+        cameraController.sessionState,
+        settingsStreams,
+    ) { inventory, sessionState, settings ->
+        PrimaryCameraStreams(
+            inventory = inventory,
+            sessionState = sessionState,
+            sessionMode = settings.sessionMode,
+            flashMode = settings.flashMode,
+            proSettings = settings.proSettings,
+            slowMotionSettings = settings.slowMotionSettings,
         )
     }
 
@@ -106,6 +124,15 @@ class ViewfinderViewModel(
         val activeFacing = activeLogical?.facing ?: LensFacing.BACK
         val availableLenses = inventory?.lensesForFacing(activeFacing).orEmpty()
 
+        val availableModes = buildList {
+            add(CameraMode.PHOTO)
+            add(CameraMode.PRO_PHOTO)
+            add(CameraMode.PRO_VIDEO)
+            if (inventory?.supportsHighSpeedVideo == true) {
+                add(CameraMode.SLOW_MOTION)
+            }
+        }
+
         val selectedMode = CameraMode.entries.firstOrNull { it.sessionMode == camera.sessionMode }
             ?: CameraMode.PHOTO
 
@@ -114,23 +141,41 @@ class ViewfinderViewModel(
         } else {
             UltraHighResCapabilities.UNSUPPORTED
         }
+        val isSlowMoMode = selectedMode == CameraMode.SLOW_MOTION
         val isVideoMode = selectedMode == CameraMode.PRO_VIDEO
-        val isHighResAvailable = if (isVideoMode) {
-            effectiveHighRes.supportsHighResVideo
-        } else {
-            effectiveHighRes.supportsHighResPhoto
+        val isHighResAvailable = when {
+            isSlowMoMode -> false
+            isVideoMode -> effectiveHighRes.supportsHighResVideo
+            else -> effectiveHighRes.supportsHighResPhoto
         }
         val isHighResEnabled = isHighResAvailable && camera.proSettings.isHighResEnabled
-        val highResBadgeLabel = if (isVideoMode) {
-            effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
-        } else {
-            effectiveHighRes.primaryPhotoBadgeLabel
+        val highResBadgeLabel = when {
+            isSlowMoMode -> null
+            isVideoMode -> effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
+            else -> effectiveHighRes.primaryPhotoBadgeLabel
         }
 
-        val desiredAspectRatio = if (isVideoMode) 16f / 9f else 4f / 3f
-        val resolvedPreviewSize = activeLens?.let {
-            cameraController.resolvePreviewSize(it, targetAspectRatio = desiredAspectRatio)
-        } ?: streaming?.previewSize ?: CameraSize(1920, 1440)
+        val highSpeedCapabilities = if (activeLogical != null && activeLens != null) {
+            HighSpeedFilter.effectiveCapabilities(activeLogical, activeLens)
+        } else {
+            HighSpeedCapabilities.UNSUPPORTED
+        }
+        val resolvedSlowMotion = if (isSlowMoMode) {
+            HighSpeedFilter.resolveConfig(camera.slowMotionSettings, highSpeedCapabilities)
+        } else {
+            null
+        }
+
+        val resolvedPreviewSize = if (activeLogical != null && activeLens != null) {
+            cameraController.resolvePreviewSizeForMode(
+                logicalCamera = activeLogical,
+                activeLens = activeLens,
+                mode = camera.sessionMode,
+                slowMotionSettings = camera.slowMotionSettings,
+            )
+        } else {
+            streaming?.previewSize ?: CameraSize(1920, 1440)
+        }
 
         val lastPhotoTs = captureEngine.lastCapturedPhoto.value?.timestampMillis ?: 0L
         val useVideoThumb = capture.latestVideoUri != null &&
@@ -143,6 +188,7 @@ class ViewfinderViewModel(
             hasCameraPermission = local.hasCameraPermission,
             hasAudioPermission = local.hasAudioPermission,
             sessionState = camera.sessionState,
+            availableModes = availableModes,
             selectedMode = selectedMode,
             activeFacing = activeFacing,
             availableLenses = availableLenses,
@@ -159,6 +205,9 @@ class ViewfinderViewModel(
             isHighResAvailable = isHighResAvailable,
             isHighResEnabled = isHighResEnabled,
             highResBadgeLabel = highResBadgeLabel,
+            highSpeedCapabilities = highSpeedCapabilities,
+            slowMotionSettings = camera.slowMotionSettings,
+            resolvedSlowMotion = resolvedSlowMotion,
             isCapturing = capture.isCapturing,
             recordingState = capture.recordingState,
             latestMediaUri = latestMediaUri,
@@ -254,6 +303,38 @@ class ViewfinderViewModel(
         cameraController.setHighResEnabled(!state.isHighResEnabled)
     }
 
+    fun onSelectSlowMotionRatio(ratio: SlowMotionRatio) {
+        if (videoCaptureEngine.isRecordingOrBusy) return
+        cameraController.updateSlowMotionSettings { current ->
+            current.copy(ratio = ratio)
+        }
+    }
+
+    fun onSetSlowMotionFpsMode(mode: SlowMotionFpsMode) {
+        if (videoCaptureEngine.isRecordingOrBusy) return
+        cameraController.updateSlowMotionSettings { current ->
+            if (mode == SlowMotionFpsMode.AUTO) {
+                current.copy(fpsMode = mode, manualSize = null, manualTargetFps = null)
+            } else {
+                current.copy(fpsMode = mode)
+            }
+        }
+    }
+
+    fun onSelectSlowMotionSize(size: CameraSize) {
+        if (videoCaptureEngine.isRecordingOrBusy) return
+        cameraController.updateSlowMotionSettings { current ->
+            current.copy(fpsMode = SlowMotionFpsMode.MANUAL, manualSize = size)
+        }
+    }
+
+    fun onSelectSlowMotionFps(fps: Int) {
+        if (videoCaptureEngine.isRecordingOrBusy) return
+        cameraController.updateSlowMotionSettings { current ->
+            current.copy(fpsMode = SlowMotionFpsMode.MANUAL, manualTargetFps = fps)
+        }
+    }
+
     fun onTapToFocus(normalizedX: Float, normalizedY: Float) {
         if (!uiState.value.isStreaming) return
         val token = focusTokenCounter.incrementAndGet()
@@ -285,8 +366,13 @@ class ViewfinderViewModel(
         val state = uiState.value
         if (!state.isStreaming) return
 
-        if (state.isVideoMode) {
-            handleVideoShutterToggle(deviceClockwiseDegrees, state.hasAudioPermission)
+        if (state.isVideoLikeMode) {
+            if (state.isSlowMotionMode && state.resolvedSlowMotion == null) {
+                showTransientStatus("Slow-Mo is unavailable on this lens")
+                return
+            }
+            val recordAudio = !state.isSlowMotionMode && state.hasAudioPermission
+            handleVideoShutterToggle(deviceClockwiseDegrees, recordAudio)
         } else {
             if (captureEngine.isCapturing.value) return
             viewModelScope.launch {
@@ -355,12 +441,20 @@ class ViewfinderViewModel(
         }
     }
 
+    private data class CameraSettingsStreams(
+        val sessionMode: CaptureSessionMode,
+        val flashMode: FlashMode,
+        val proSettings: ProCameraSettings,
+        val slowMotionSettings: SlowMotionSettings,
+    )
+
     private data class PrimaryCameraStreams(
         val inventory: CameraInventory?,
         val sessionState: CameraSessionState,
         val sessionMode: CaptureSessionMode,
         val flashMode: FlashMode,
         val proSettings: ProCameraSettings,
+        val slowMotionSettings: SlowMotionSettings,
     )
 
     private data class CaptureStreamsSnapshot(

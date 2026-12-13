@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -19,11 +20,15 @@ import android.view.Surface
 import com.mog30.prismcamera.core.camera.capability.CameraCapabilityInspector
 import com.mog30.prismcamera.core.camera.capability.CameraInventory
 import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
+import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
+import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
 import com.mog30.prismcamera.core.camera.capability.SizeSelector
+import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
@@ -86,6 +91,8 @@ data class ActiveSessionSnapshot(
     val sessionMode: CaptureSessionMode,
     val proSettings: ProCameraSettings,
     val resolvedPro: ResolvedCaptureParams,
+    val slowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT,
+    val resolvedSlowMotion: ResolvedSlowMotionConfig? = null,
 )
 
 /**
@@ -114,6 +121,9 @@ class PrismCameraController(
     private val _proSettings = MutableStateFlow(ProCameraSettings.AUTO)
     val proSettings: StateFlow<ProCameraSettings> = _proSettings.asStateFlow()
 
+    private val _slowMotionSettings = MutableStateFlow(SlowMotionSettings.DEFAULT)
+    val slowMotionSettings: StateFlow<SlowMotionSettings> = _slowMotionSettings.asStateFlow()
+
     private val _liveTelemetry = MutableStateFlow(LiveCameraTelemetry())
     val liveTelemetry: StateFlow<LiveCameraTelemetry> = _liveTelemetry.asStateFlow()
 
@@ -132,6 +142,7 @@ class PrismCameraController(
     private var currentFlashMode: FlashMode = FlashMode.OFF
     private var currentSessionMode: CaptureSessionMode = CaptureSessionMode.AUTO_PHOTO
     private var currentProSettings: ProCameraSettings = ProCameraSettings.AUTO
+    private var currentSlowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT
     private var latestTelemetry: LiveCameraTelemetry = LiveCameraTelemetry()
     private var lastTelemetryEmitUptimeMs: Long = 0L
     private var pinnedPhysicalCameraId: String? = null
@@ -175,6 +186,29 @@ class PrismCameraController(
         maxWidth = maxWidth,
         maxHeight = maxHeight,
     )
+
+    /**
+     * Resolves preview buffer size accounting for mode-specific constraints: in
+     * [CaptureSessionMode.SLOW_MOTION] the preview surface must match the chosen high-speed video
+     * size from [android.hardware.camera2.params.StreamConfigurationMap.getHighSpeedVideoSizes].
+     */
+    fun resolvePreviewSizeForMode(
+        logicalCamera: LogicalCameraInfo,
+        activeLens: PhysicalLensInfo,
+        mode: CaptureSessionMode,
+        slowMotionSettings: SlowMotionSettings = _slowMotionSettings.value,
+    ): CameraSize {
+        if (mode == CaptureSessionMode.SLOW_MOTION) {
+            val hsCaps = HighSpeedFilter.effectiveCapabilities(logicalCamera, activeLens)
+            HighSpeedFilter.resolveConfig(slowMotionSettings, hsCaps)?.size?.let { return it }
+        }
+        val aspectRatio = if (mode == CaptureSessionMode.PRO_VIDEO || mode == CaptureSessionMode.SLOW_MOTION) {
+            16f / 9f
+        } else {
+            4f / 3f
+        }
+        return resolvePreviewSize(activeLens, targetAspectRatio = aspectRatio)
+    }
 
     /**
      * Attaches the viewfinder [Surface] and (re)configures the active capture session if a camera
@@ -264,7 +298,7 @@ class PrismCameraController(
             currentSessionMode = mode
             _sessionMode.value = mode
 
-            if (mode != CaptureSessionMode.PRO_VIDEO) {
+            if (mode != CaptureSessionMode.PRO_VIDEO && mode != CaptureSessionMode.SLOW_MOTION) {
                 isVideoRecordingActive = false
                 recordingTargetSurfaces = emptyList()
             }
@@ -281,6 +315,11 @@ class PrismCameraController(
                 )
                 currentProSettings = coerced
                 _proSettings.value = coerced
+
+                val hsCaps = HighSpeedFilter.effectiveCapabilities(logical, lens)
+                val coercedSlowMo = currentSlowMotionSettings.coercedTo(hsCaps)
+                currentSlowMotionSettings = coercedSlowMo
+                _slowMotionSettings.value = coercedSlowMo
             }
 
             val generation = sessionGeneration.get()
@@ -288,12 +327,56 @@ class PrismCameraController(
                 return@execute
             }
 
-            val videoTopologyChanged =
-                (previousMode == CaptureSessionMode.PRO_VIDEO) != (mode == CaptureSessionMode.PRO_VIDEO)
+            val topologyChanged =
+                (previousMode == CaptureSessionMode.PRO_VIDEO) != (mode == CaptureSessionMode.PRO_VIDEO) ||
+                    (previousMode == CaptureSessionMode.SLOW_MOTION) != (mode == CaptureSessionMode.SLOW_MOTION)
             val customPhotoResolutionActive = currentProSettings.photoResolution != null ||
                 currentProSettings.isHighResEnabled
 
-            if (videoTopologyChanged || customPhotoResolutionActive || captureSession == null) {
+            if (topologyChanged || customPhotoResolutionActive || captureSession == null) {
+                configureCaptureSessionLocked(generation)
+            } else {
+                updateRepeatingPreviewRequestLocked(generation)
+            }
+        }
+    }
+
+    /**
+     * Updates [SlowMotionSettings] (1/4x vs 1/8x, Auto vs Manual FPS, resolution) and cleanly
+     * reconfigures the [CameraConstrainedHighSpeedCaptureSession] when active.
+     */
+    fun updateSlowMotionSettings(transform: (SlowMotionSettings) -> SlowMotionSettings) {
+        cameraThread.executor.execute {
+            val previous = currentSlowMotionSettings
+            val updatedRaw = transform(previous)
+            val logical = activeLogicalCamera
+            val lens = activeLens
+            val hsCaps = if (logical != null && lens != null) {
+                HighSpeedFilter.effectiveCapabilities(logical, lens)
+            } else {
+                HighSpeedCapabilities.UNSUPPORTED
+            }
+            val updated = updatedRaw.coercedTo(hsCaps)
+            if (updated == previous) return@execute
+
+            val previousConfig = HighSpeedFilter.resolveConfig(previous, hsCaps)
+            val updatedConfig = HighSpeedFilter.resolveConfig(updated, hsCaps)
+
+            currentSlowMotionSettings = updated
+            _slowMotionSettings.value = updated
+
+            val generation = sessionGeneration.get()
+            if (
+                currentSessionMode != CaptureSessionMode.SLOW_MOTION ||
+                !isOpenRequested ||
+                cameraDevice == null ||
+                previewSurface?.isValid != true
+            ) {
+                return@execute
+            }
+
+            val sizeChanged = previousConfig?.size != updatedConfig?.size
+            if (sizeChanged || captureSession == null) {
                 configureCaptureSessionLocked(generation)
             } else {
                 updateRepeatingPreviewRequestLocked(generation)
@@ -375,7 +458,7 @@ class PrismCameraController(
             val needsReconfigure = highResChanged || when (currentSessionMode) {
                 CaptureSessionMode.PRO_PHOTO -> previous.photoResolution != updated.photoResolution
                 CaptureSessionMode.PRO_VIDEO -> previous.videoResolution != updated.videoResolution
-                CaptureSessionMode.AUTO_PHOTO -> false
+                CaptureSessionMode.AUTO_PHOTO, CaptureSessionMode.SLOW_MOTION -> false
             }
 
             if (needsReconfigure) {
@@ -689,11 +772,21 @@ class PrismCameraController(
                     CaptureRequest.CONTROL_AF_TRIGGER,
                     CameraMetadata.CONTROL_AF_TRIGGER_START,
                 )
-                session.captureSingleRequest(
-                    triggerBuilder.build(),
-                    cameraThread.executor,
-                    createRepeatingCaptureCallback(generation),
-                )
+                val builtTrigger = triggerBuilder.build()
+                if (session is CameraConstrainedHighSpeedCaptureSession) {
+                    val burst = session.createHighSpeedRequestList(builtTrigger)
+                    session.captureBurstRequests(
+                        burst,
+                        cameraThread.executor,
+                        createRepeatingCaptureCallback(generation),
+                    )
+                } else {
+                    session.captureSingleRequest(
+                        builtTrigger,
+                        cameraThread.executor,
+                        createRepeatingCaptureCallback(generation),
+                    )
+                }
             }
 
             val resetRunnable = Runnable {
@@ -746,6 +839,8 @@ class PrismCameraController(
                     sessionMode = currentSessionMode,
                     proSettings = currentProSettings,
                     resolvedPro = resolveCurrentProParamsLocked(logical, lens),
+                    slowMotionSettings = currentSlowMotionSettings,
+                    resolvedSlowMotion = resolveSlowMotionConfigLocked(logical, lens),
                 ),
             )
         }
@@ -813,6 +908,11 @@ class PrismCameraController(
         )
         currentProSettings = coercedPro
         _proSettings.value = coercedPro
+
+        val effectiveHighSpeed = HighSpeedFilter.effectiveCapabilities(logicalCamera, targetLens)
+        val coercedSlowMo = currentSlowMotionSettings.coercedTo(effectiveHighSpeed)
+        currentSlowMotionSettings = coercedSlowMo
+        _slowMotionSettings.value = coercedSlowMo
 
         val needsReopenDevice = cameraDevice == null || activeLogicalCamera?.cameraId != logicalCamera.cameraId
         val shouldPinPhysical =
@@ -930,28 +1030,40 @@ class PrismCameraController(
         closeSessionLocked()
 
         val effectiveHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens)
+        val resolvedSlowMo = resolveSlowMotionConfigLocked(logical, lens)
+        val useHighSpeedSession =
+            currentSessionMode == CaptureSessionMode.SLOW_MOTION && resolvedSlowMo != null
         val resolvedPro = resolveCurrentProParamsLocked(logical, lens)
 
-        val providedSpecs = sessionSurfaceProviders
-            .flatMap { provider ->
-                provider.prepareAuxiliarySurfaces(
-                    logicalCamera = logical,
-                    activeLens = lens,
-                    targetAspectRatio = targetAspectRatio,
-                    sessionMode = currentSessionMode,
-                    proSettings = currentProSettings,
-                )
-            }
-            .filter { it.surface.isValid }
-        val extraSpecs = extraOutputSurfaces
-            .filter(Surface::isValid)
-            .map { AuxiliarySurfaceSpec(it, SensorPixelMode.DEFAULT) }
+        val providedSpecs = if (useHighSpeedSession) {
+            emptyList()
+        } else {
+            sessionSurfaceProviders
+                .flatMap { provider ->
+                    provider.prepareAuxiliarySurfaces(
+                        logicalCamera = logical,
+                        activeLens = lens,
+                        targetAspectRatio = targetAspectRatio,
+                        sessionMode = currentSessionMode,
+                        proSettings = currentProSettings,
+                    )
+                }
+                .filter { it.surface.isValid }
+        }
+        val extraSpecs = if (useHighSpeedSession) {
+            emptyList()
+        } else {
+            extraOutputSurfaces
+                .filter(Surface::isValid)
+                .map { AuxiliarySurfaceSpec(it, SensorPixelMode.DEFAULT) }
+        }
         val recordingSpecs = recordingTargetSurfaces.filter { it.surface.isValid }
 
         val auxSpecs = (providedSpecs + extraSpecs + recordingSpecs)
             .filter { it.surface !== surface }
             .distinctBy { it.surface }
-        val pinnedPhysical = pinnedPhysicalCameraId
+            .let { list -> if (useHighSpeedSession) list.take(1) else list }
+        val pinnedPhysical = if (useHighSpeedSession) null else pinnedPhysicalCameraId
 
         val sessionCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
@@ -975,6 +1087,33 @@ class PrismCameraController(
                     message = "Failed to configure CameraCaptureSession for camera ${device.id}",
                 )
             }
+        }
+
+        if (useHighSpeedSession) {
+            val highSpeedConfigs = (listOf(surface) + auxSpecs.map { it.surface })
+                .map { OutputConfiguration(it) }
+            val highSpeedSessionConfig = SessionConfiguration(
+                SessionConfiguration.SESSION_HIGH_SPEED,
+                highSpeedConfigs,
+                cameraThread.executor,
+                sessionCallback,
+            )
+            try {
+                device.createCaptureSession(highSpeedSessionConfig)
+            } catch (accessException: CameraAccessException) {
+                completePendingSessionCallbacksLocked(success = false)
+                _sessionState.value = CameraSessionState.Error(
+                    reason = accessException.toErrorReason(),
+                    message = accessException.message ?: "Failed to create high-speed capture session",
+                )
+            } catch (illegalState: IllegalStateException) {
+                completePendingSessionCallbacksLocked(success = false)
+                _sessionState.value = CameraSessionState.Error(
+                    reason = CameraErrorReason.SESSION_CONFIG_FAILED,
+                    message = illegalState.message ?: "Camera device closed during high-speed setup",
+                )
+            }
+            return
         }
 
         val usesAnyMaxResSurface =
@@ -1122,7 +1261,10 @@ class PrismCameraController(
         )
 
         try {
-            val requestBuilder = if (isVideoRecordingActive && recordingTargetSurfaces.isNotEmpty()) {
+            val useRecordTemplate =
+                (isVideoRecordingActive && recordingTargetSurfaces.isNotEmpty()) ||
+                    session is CameraConstrainedHighSpeedCaptureSession
+            val requestBuilder = if (useRecordTemplate) {
                 previewRequestFactory.createRecordRequestBuilder(
                     cameraDevice = device,
                     characteristics = chars,
@@ -1137,11 +1279,21 @@ class PrismCameraController(
                     config = requestConfig,
                 )
             }
-            session.setSingleRepeatingRequest(
-                requestBuilder.build(),
-                cameraThread.executor,
-                createRepeatingCaptureCallback(generation),
-            )
+            val builtRequest = requestBuilder.build()
+            if (session is CameraConstrainedHighSpeedCaptureSession) {
+                val highSpeedBurst = session.createHighSpeedRequestList(builtRequest)
+                session.setRepeatingBurstRequests(
+                    highSpeedBurst,
+                    cameraThread.executor,
+                    createRepeatingCaptureCallback(generation),
+                )
+            } else {
+                session.setSingleRepeatingRequest(
+                    builtRequest,
+                    cameraThread.executor,
+                    createRepeatingCaptureCallback(generation),
+                )
+            }
             val previousPhysicalId = (_sessionState.value as? CameraSessionState.Streaming)
                 ?.activePhysicalCameraId
                 ?: pinnedPhysicalCameraId
@@ -1175,6 +1327,15 @@ class PrismCameraController(
             listOf(preview)
         }
 
+    private fun resolveSlowMotionConfigLocked(
+        logical: LogicalCameraInfo,
+        lens: PhysicalLensInfo,
+    ): ResolvedSlowMotionConfig? {
+        if (currentSessionMode != CaptureSessionMode.SLOW_MOTION) return null
+        val hsCaps = HighSpeedFilter.effectiveCapabilities(logical, lens)
+        return HighSpeedFilter.resolveConfig(currentSlowMotionSettings, hsCaps)
+    }
+
     private fun resolveCurrentProParamsLocked(
         logical: LogicalCameraInfo,
         lens: PhysicalLensInfo,
@@ -1184,6 +1345,8 @@ class PrismCameraController(
         capabilities = logical.proCapabilities,
         telemetry = latestTelemetry,
         ultraHighRes = UltraHighResFilter.effectiveCapabilities(logical, lens),
+        slowMotionConfig = resolveSlowMotionConfigLocked(logical, lens),
+        isRecordingActive = isVideoRecordingActive,
     )
 
     private fun restoreContinuousPreviewLocked(generation: Long) {
@@ -1214,11 +1377,21 @@ class PrismCameraController(
                     CaptureRequest.CONTROL_AF_TRIGGER,
                     CameraMetadata.CONTROL_AF_TRIGGER_CANCEL,
                 )
-                session.captureSingleRequest(
-                    cancelBuilder.build(),
-                    cameraThread.executor,
-                    createRepeatingCaptureCallback(generation),
-                )
+                val builtCancel = cancelBuilder.build()
+                if (session is CameraConstrainedHighSpeedCaptureSession) {
+                    val burst = session.createHighSpeedRequestList(builtCancel)
+                    session.captureBurstRequests(
+                        burst,
+                        cameraThread.executor,
+                        createRepeatingCaptureCallback(generation),
+                    )
+                } else {
+                    session.captureSingleRequest(
+                        builtCancel,
+                        cameraThread.executor,
+                        createRepeatingCaptureCallback(generation),
+                    )
+                }
             }
         }
         updateRepeatingPreviewRequestLocked(generation)

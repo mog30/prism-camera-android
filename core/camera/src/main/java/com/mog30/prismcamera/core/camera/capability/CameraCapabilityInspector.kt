@@ -138,6 +138,7 @@ class CameraCapabilityInspector(
             capabilities = capabilities,
             aeFpsRanges = fpsRanges,
         )
+        val highSpeedCapabilities = characteristics.extractHighSpeedCapabilities(capabilities)
 
         return LogicalCameraInfo(
             cameraId = cameraId,
@@ -153,6 +154,7 @@ class CameraCapabilityInspector(
             defaultLens = defaultLens,
             proCapabilities = proCapabilities,
             ultraHighResCapabilities = logicalUltraHighRes,
+            highSpeedCapabilities = highSpeedCapabilities,
         )
     }
 
@@ -204,6 +206,7 @@ class CameraCapabilityInspector(
             aeFpsRanges = fpsRanges,
             requiresPhysicalPinning = !logicalSupportsUltraHighRes && physicalCameraId != logicalCameraId,
         )
+        val highSpeedCapabilities = characteristics.extractHighSpeedCapabilities(capabilities)
 
         return PhysicalLensInfo(
             physicalCameraId = physicalCameraId,
@@ -224,6 +227,7 @@ class CameraCapabilityInspector(
             supportsUltraHighResolution = ultraHighRes.isSupported,
             proCapabilities = proCapabilities,
             ultraHighResCapabilities = ultraHighRes,
+            highSpeedCapabilities = highSpeedCapabilities,
         )
     }
 
@@ -371,6 +375,39 @@ class CameraCapabilityInspector(
             maxResActiveArraySize = maxResActiveArray,
             hasMandatoryMaxResCombinations = !mandatoryMaxResCombos.isNullOrEmpty(),
             requiresPhysicalPinning = requiresPhysicalPinning,
+        )
+    }
+
+    private fun CameraCharacteristics.extractHighSpeedCapabilities(
+        capabilities: Set<Int>,
+    ): HighSpeedCapabilities {
+        val hasHighSpeedCap =
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO in capabilities
+        if (!hasHighSpeedCap) return HighSpeedCapabilities.UNSUPPORTED
+
+        val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?: return HighSpeedCapabilities.UNSUPPORTED
+
+        val highSpeedSizes = runCatching { map.highSpeedVideoSizes }.getOrNull()
+            ?: return HighSpeedCapabilities.UNSUPPORTED
+
+        val sizesWithRanges = highSpeedSizes.mapNotNull { androidSize ->
+            val fpsRanges = runCatching {
+                map.getHighSpeedVideoFpsRangesFor(androidSize)
+            }.getOrNull()?.map { it.lower..it.upper }.orEmpty()
+            if (fpsRanges.isEmpty()) {
+                null
+            } else {
+                CameraSize.fromAndroidSize(androidSize) to fpsRanges
+            }
+        }
+
+        val profiles = HighSpeedFilter.buildProfiles(sizesWithRanges)
+        if (profiles.isEmpty()) return HighSpeedCapabilities.UNSUPPORTED
+
+        return HighSpeedCapabilities(
+            isSupported = true,
+            profiles = profiles,
         )
     }
 

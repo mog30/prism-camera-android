@@ -101,6 +101,7 @@ fun TopCameraHudBar(
     isHighResAvailable: Boolean,
     isHighResEnabled: Boolean,
     highResBadgeLabel: String?,
+    slowMoHudLabel: String?,
     controlsLocked: Boolean,
     onCycleFlashMode: () -> Unit,
     onToggleHighRes: () -> Unit,
@@ -177,6 +178,13 @@ fun TopCameraHudBar(
                 if (isHighResEnabled) {
                     Text(
                         text = "HI-RES",
+                        style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (slowMoHudLabel != null) {
+                    Text(
+                        text = slowMoHudLabel,
                         style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -376,8 +384,18 @@ fun RecordingTimerPill(
                 style = MaterialTheme.typography.labelMediumEmphasized.tabularNumbers(),
                 color = MaterialTheme.colorScheme.error,
             )
+            val detailsText = buildString {
+                append(ProValueFormatter.formatResolution(active.size))
+                append(" · ")
+                append(active.targetFps)
+                append(" FPS")
+                active.slowdownLabel?.let { ratio ->
+                    append(" · ")
+                    append(ratio)
+                }
+            }
             Text(
-                text = "${ProValueFormatter.formatResolution(active.size)} · ${active.targetFps} FPS",
+                text = detailsText,
                 style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -460,6 +478,7 @@ private fun LatestPhotoThumbnailButton(
 @Composable
 fun CameraModeFloatingToolbar(
     isPortrait: Boolean,
+    availableModes: List<CameraMode>,
     selectedMode: CameraMode,
     enabled: Boolean,
     onSelectMode: (CameraMode) -> Unit,
@@ -475,7 +494,7 @@ fun CameraModeFloatingToolbar(
             contentPadding = contentPadding,
             modifier = modifier,
         ) {
-            CameraMode.entries.forEach { mode ->
+            availableModes.forEach { mode ->
                 val selected = mode == selectedMode
                 ToggleButton(
                     checked = selected,
@@ -497,7 +516,7 @@ fun CameraModeFloatingToolbar(
             contentPadding = contentPadding,
             modifier = modifier,
         ) {
-            CameraMode.entries.forEach { mode ->
+            availableModes.forEach { mode ->
                 val selected = mode == selectedMode
                 ToggleButton(
                     checked = selected,

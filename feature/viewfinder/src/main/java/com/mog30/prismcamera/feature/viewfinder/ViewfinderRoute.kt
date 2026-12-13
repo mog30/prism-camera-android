@@ -40,6 +40,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
+import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.ui.components.ShutterButtonMode
 import com.mog30.prismcamera.feature.pro.components.ProControlsOverlay
@@ -49,6 +52,7 @@ import com.mog30.prismcamera.feature.viewfinder.components.CameraPermissionScree
 import com.mog30.prismcamera.feature.viewfinder.components.LensSwitcherBar
 import com.mog30.prismcamera.feature.viewfinder.components.RecordingTimerPill
 import com.mog30.prismcamera.feature.viewfinder.components.ShutterControlRow
+import com.mog30.prismcamera.feature.viewfinder.components.SlowMoControlsPanel
 import com.mog30.prismcamera.feature.viewfinder.components.TapToFocusOverlay
 import com.mog30.prismcamera.feature.viewfinder.components.TopCameraHudBar
 import com.mog30.prismcamera.feature.viewfinder.preview.CameraPreviewSurface
@@ -153,6 +157,10 @@ fun ViewfinderRoute(
         onCycleFlashMode = viewModel::onCycleFlashMode,
         onToggleHighRes = viewModel::onToggleHighRes,
         onSelectMode = viewModel::onSelectMode,
+        onSelectSlowMotionRatio = viewModel::onSelectSlowMotionRatio,
+        onSetSlowMotionFpsMode = viewModel::onSetSlowMotionFpsMode,
+        onSelectSlowMotionSize = viewModel::onSelectSlowMotionSize,
+        onSelectSlowMotionFps = viewModel::onSelectSlowMotionFps,
         onShutterClick = { viewModel.onPrimaryShutterClick(deviceClockwiseDegrees) },
         onOpenGalleryClick = { uri ->
             openInSystemGallery(
@@ -179,16 +187,25 @@ private fun ViewfinderScreen(
     onCycleFlashMode: () -> Unit,
     onToggleHighRes: () -> Unit,
     onSelectMode: (CameraMode) -> Unit,
+    onSelectSlowMotionRatio: (SlowMotionRatio) -> Unit,
+    onSetSlowMotionFpsMode: (SlowMotionFpsMode) -> Unit,
+    onSelectSlowMotionSize: (CameraSize) -> Unit,
+    onSelectSlowMotionFps: (Int) -> Unit,
     onShutterClick: () -> Unit,
     onOpenGalleryClick: (Uri) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val motionScheme = MaterialTheme.motionScheme
-    val shutterMode = if (uiState.isVideoMode) ShutterButtonMode.VIDEO else ShutterButtonMode.PHOTO
-    val isShutterActive = if (uiState.isVideoMode) uiState.isRecordingVideo else uiState.isCapturing
+    val shutterMode = if (uiState.isVideoLikeMode) ShutterButtonMode.VIDEO else ShutterButtonMode.PHOTO
+    val isShutterActive = if (uiState.isVideoLikeMode) uiState.isRecordingVideo else uiState.isCapturing
+    val slowMoReady = !uiState.isSlowMotionMode || uiState.resolvedSlowMotion != null
     val shutterEnabled = uiState.isStreaming &&
+        slowMoReady &&
         uiState.recordingState !is VideoRecordingState.Preparing &&
         uiState.recordingState !is VideoRecordingState.Finalizing
+    val slowMoHudLabel = uiState.resolvedSlowMotion?.let { cfg ->
+        "${cfg.captureFps} FPS · ${cfg.ratio.label}"
+    }
 
     Box(
         modifier = modifier
@@ -198,6 +215,7 @@ private fun ViewfinderScreen(
         // Placed before main interactive content and elevated via zIndex(1f) per M3 Expressive a11y spec.
         CameraModeFloatingToolbar(
             isPortrait = isPortrait,
+            availableModes = uiState.availableModes,
             selectedMode = uiState.selectedMode,
             enabled = !uiState.isRecordingBusy,
             onSelectMode = onSelectMode,
@@ -249,6 +267,7 @@ private fun ViewfinderScreen(
                 isHighResAvailable = uiState.isHighResAvailable,
                 isHighResEnabled = uiState.isHighResEnabled,
                 highResBadgeLabel = uiState.highResBadgeLabel,
+                slowMoHudLabel = slowMoHudLabel,
                 controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
                 onCycleFlashMode = onCycleFlashMode,
                 onToggleHighRes = onToggleHighRes,
@@ -302,6 +321,17 @@ private fun ViewfinderScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ProControlsOverlay()
+
+            SlowMoControlsPanel(
+                visible = uiState.isSlowMotionMode && !uiState.isRecordingBusy,
+                capabilities = uiState.highSpeedCapabilities,
+                settings = uiState.slowMotionSettings,
+                resolved = uiState.resolvedSlowMotion,
+                onSelectRatio = onSelectSlowMotionRatio,
+                onSetFpsMode = onSetSlowMotionFpsMode,
+                onSelectSize = onSelectSlowMotionSize,
+                onSelectFps = onSelectSlowMotionFps,
+            )
 
             if (!uiState.isRecordingBusy) {
                 LensSwitcherBar(

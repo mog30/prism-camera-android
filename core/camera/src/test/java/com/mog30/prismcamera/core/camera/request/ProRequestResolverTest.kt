@@ -3,7 +3,9 @@ package com.mog30.prismcamera.core.camera.request
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.FocusDistanceCalibration
 import com.mog30.prismcamera.core.camera.capability.ProCapabilities
+import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
+import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 import com.mog30.prismcamera.core.camera.capability.VideoSizeProfile
 import org.junit.Assert.assertEquals
@@ -193,5 +195,40 @@ class ProRequestResolverTest {
         assertEquals(SensorPixelMode.MAXIMUM_RESOLUTION, resolved.previewSensorPixelMode)
         assertEquals(SensorPixelMode.MAXIMUM_RESOLUTION, resolved.captureSensorPixelMode)
         assertEquals(24..24, resolved.targetFpsRange)
+    }
+
+    @Test
+    fun resolve_slowMotionSwitchesBetweenPreviewAndRecordHighSpeedFpsRanges() {
+        val slowMoConfig = ResolvedSlowMotionConfig(
+            size = CameraSize(1280, 720),
+            captureFps = 240,
+            playbackFps = 30,
+            previewFpsRange = 30..240,
+            recordFpsRange = 240..240,
+            ratio = SlowMotionRatio.EIGHTH_X,
+        )
+
+        val idle = ProRequestResolver.resolve(
+            mode = CaptureSessionMode.SLOW_MOTION,
+            settings = ProCameraSettings(iso = 800, whiteBalanceKelvin = 3200),
+            capabilities = fullCaps,
+            slowMotionConfig = slowMoConfig,
+            isRecordingActive = false,
+        )
+        assertTrue(idle.isHighSpeedMode)
+        assertTrue(idle.isVideoMode)
+        assertFalse(idle.useManualAe)
+        assertFalse(idle.useManualWhiteBalance)
+        assertEquals(30..240, idle.targetFpsRange)
+
+        val recording = ProRequestResolver.resolve(
+            mode = CaptureSessionMode.SLOW_MOTION,
+            settings = ProCameraSettings.AUTO,
+            capabilities = fullCaps,
+            slowMotionConfig = slowMoConfig,
+            isRecordingActive = true,
+        )
+        assertTrue(recording.isHighSpeedMode)
+        assertEquals(240..240, recording.targetFpsRange)
     }
 }

@@ -292,6 +292,13 @@ class PreviewRequestFactory {
         resolvedPro: ResolvedCaptureParams,
     ) {
         val requested = resolvedPro.targetFpsRange ?: return
+        if (resolvedPro.isHighSpeedMode) {
+            builder.set(
+                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                Range(requested.first, requested.last),
+            )
+            return
+        }
         val available =
             characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
                 ?: return

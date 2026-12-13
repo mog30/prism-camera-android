@@ -56,6 +56,7 @@ data class PhysicalLensInfo(
     val supportsUltraHighResolution: Boolean,
     val proCapabilities: ProCapabilities = ProCapabilities.EMPTY,
     val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
+    val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
 )
 
 data class LogicalCameraInfo(
@@ -72,6 +73,7 @@ data class LogicalCameraInfo(
     val defaultLens: PhysicalLensInfo,
     val proCapabilities: ProCapabilities = ProCapabilities.EMPTY,
     val ultraHighResCapabilities: UltraHighResCapabilities = UltraHighResCapabilities.UNSUPPORTED,
+    val highSpeedCapabilities: HighSpeedCapabilities = HighSpeedCapabilities.UNSUPPORTED,
 )
 
 data class CameraInventory(
@@ -90,6 +92,12 @@ data class CameraInventory(
 
     val allCameras: List<LogicalCameraInfo>
         get() = backCameras + frontCameras + externalCameras
+
+    val supportsHighSpeedVideo: Boolean
+        get() = allCameras.any { logical ->
+            logical.highSpeedCapabilities.isSupported ||
+                logical.physicalLenses.any { it.highSpeedCapabilities.isSupported }
+        }
 
     fun findLogicalCamera(cameraId: String): LogicalCameraInfo? =
         allCameras.firstOrNull { it.cameraId == cameraId }
