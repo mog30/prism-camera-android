@@ -11,6 +11,9 @@ enum class CaptureSessionMode {
     SLOW_MOTION,
     PORTRAIT_PHOTO,
     PORTRAIT_VIDEO,
+    NIGHT,
+    ASTRO,
+    HYPERLAPSE,
 }
 
 /**

@@ -6,6 +6,7 @@ import com.mog30.prismcamera.core.camera.capability.CameraCapabilityInspector
 import com.mog30.prismcamera.core.camera.capture.AutoPhotoCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.MediaStorePhotoSaver
 import com.mog30.prismcamera.core.camera.capture.MediaStoreVideoSaver
+import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.ProVideoCaptureEngine
 import com.mog30.prismcamera.core.camera.request.PreviewRequestFactory
 import com.mog30.prismcamera.core.camera.session.CameraExecutorThread
@@ -38,6 +39,13 @@ val cameraModule = module {
             cameraController = get(),
             cameraThread = get(),
             previewRequestFactory = get(),
+            mediaStorePhotoSaver = get(),
+        )
+    }
+    single {
+        MultiFrameCaptureEngine(
+            cameraController = get(),
+            cameraThread = get(),
             mediaStorePhotoSaver = get(),
         )
     }

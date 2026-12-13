@@ -41,18 +41,24 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mog30.prismcamera.core.camera.capability.CameraSize
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSpeed
 import com.mog30.prismcamera.core.camera.capability.PortraitBackend
 import com.mog30.prismcamera.core.camera.capability.SlowMotionFpsMode
 import com.mog30.prismcamera.core.camera.capability.SlowMotionRatio
+import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureProgress
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.gl.lut.LutPresetId
+import com.mog30.prismcamera.core.processing.astro.AstroStackMode
 import com.mog30.prismcamera.core.ui.components.ShutterButtonMode
 import com.mog30.prismcamera.feature.pro.components.ProControlsOverlay
 import com.mog30.prismcamera.feature.pro.components.ProTelemetryStrip
 import com.mog30.prismcamera.feature.viewfinder.components.CameraModeFloatingToolbar
 import com.mog30.prismcamera.feature.viewfinder.components.CameraPermissionScreen
+import com.mog30.prismcamera.feature.viewfinder.components.HyperlapseControlsPanel
 import com.mog30.prismcamera.feature.viewfinder.components.LensSwitcherBar
 import com.mog30.prismcamera.feature.viewfinder.components.LutFilterPanel
+import com.mog30.prismcamera.feature.viewfinder.components.MultiFrameCaptureProgressPill
+import com.mog30.prismcamera.feature.viewfinder.components.NightAndAstroControlsPanel
 import com.mog30.prismcamera.feature.viewfinder.components.PortraitControlsPanel
 import com.mog30.prismcamera.feature.viewfinder.components.RecordingTimerPill
 import com.mog30.prismcamera.feature.viewfinder.components.ShutterControlRow
@@ -105,7 +111,7 @@ fun ViewfinderRoute(
 
     // Request RECORD_AUDIO once when entering Pro Video or Portrait Video (still records muted if denied).
     LaunchedEffect(uiState.selectedMode, uiState.isPortraitVideo, uiState.hasCameraPermission) {
-        val needsAudio = uiState.isVideoLikeMode && !uiState.isSlowMotionMode
+        val needsAudio = uiState.isVideoLikeMode && !uiState.isSlowMotionMode && !uiState.isHyperlapseMode
         if (needsAudio && uiState.hasCameraPermission) {
             val audioGranted = ContextCompat.checkSelfPermission(
                 context,
@@ -167,6 +173,11 @@ fun ViewfinderRoute(
         onSetLutIntensity = viewModel::onSetLutIntensity,
         onSetPortraitVideo = viewModel::onSetPortraitVideo,
         onSetPortraitBokehStrength = viewModel::onSetPortraitBokehStrength,
+        onSetAstroSubMode = viewModel::onSetAstroSubMode,
+        onSelectAstroStackMode = viewModel::onSelectAstroStackMode,
+        onToggleAstroRawDng = viewModel::onToggleAstroRawDng,
+        onSelectHyperlapseSpeed = viewModel::onSelectHyperlapseSpeed,
+        onToggleHyperlapseStabilization = viewModel::onToggleHyperlapseStabilization,
         onSelectMode = viewModel::onSelectMode,
         onSelectSlowMotionRatio = viewModel::onSelectSlowMotionRatio,
         onSetSlowMotionFpsMode = viewModel::onSetSlowMotionFpsMode,
@@ -203,6 +214,11 @@ private fun ViewfinderScreen(
     onSetLutIntensity: (Float) -> Unit,
     onSetPortraitVideo: (Boolean) -> Unit,
     onSetPortraitBokehStrength: (Float) -> Unit,
+    onSetAstroSubMode: (Boolean) -> Unit,
+    onSelectAstroStackMode: (AstroStackMode) -> Unit,
+    onToggleAstroRawDng: () -> Unit,
+    onSelectHyperlapseSpeed: (HyperlapseSpeed) -> Unit,
+    onToggleHyperlapseStabilization: () -> Unit,
     onSelectMode: (CameraMode) -> Unit,
     onSelectSlowMotionRatio: (SlowMotionRatio) -> Unit,
     onSetSlowMotionFpsMode: (SlowMotionFpsMode) -> Unit,
@@ -214,14 +230,25 @@ private fun ViewfinderScreen(
 ) {
     val motionScheme = MaterialTheme.motionScheme
     val shutterMode = if (uiState.isVideoLikeMode) ShutterButtonMode.VIDEO else ShutterButtonMode.PHOTO
-    val isShutterActive = if (uiState.isVideoLikeMode) uiState.isRecordingVideo else uiState.isCapturing
+    val isShutterActive = when {
+        uiState.isVideoLikeMode -> uiState.isRecordingVideo
+        uiState.isNightMode -> uiState.isMultiFrameBusy
+        else -> uiState.isCapturing
+    }
     val slowMoReady = !uiState.isSlowMotionMode || uiState.resolvedSlowMotion != null
     val shutterEnabled = uiState.isStreaming &&
         slowMoReady &&
+        uiState.multiFrameProgress !is MultiFrameCaptureProgress.Processing &&
         uiState.recordingState !is VideoRecordingState.Preparing &&
         uiState.recordingState !is VideoRecordingState.Finalizing
     val slowMoHudLabel = uiState.resolvedSlowMotion?.let { cfg ->
         "${cfg.captureFps} FPS · ${cfg.ratio.label}"
+    }
+    val nightOrHyperlapseHudLabel = when {
+        uiState.isNightMode && uiState.isAstroSubMode -> "ASTRO"
+        uiState.isNightMode -> "NIGHT HDR"
+        uiState.isHyperlapseMode -> "HYPER ${uiState.hyperlapseSettings.speed.label}"
+        else -> null
     }
     val lutHudLabel = if (uiState.activeLutFilter.isActive) {
         uiState.availableLutPresets
@@ -251,7 +278,7 @@ private fun ViewfinderScreen(
             isPortrait = isPortrait,
             availableModes = uiState.availableModes,
             selectedMode = uiState.selectedMode,
-            enabled = !uiState.isRecordingBusy,
+            enabled = !uiState.isAnyCaptureBusy,
             onSelectMode = onSelectMode,
             modifier = if (isPortrait) {
                 Modifier
@@ -307,12 +334,18 @@ private fun ViewfinderScreen(
                 isLutSelected = uiState.isLutPanelExpanded || uiState.activeLutFilter.isActive,
                 lutHudLabel = lutHudLabel,
                 portraitHudLabel = portraitHudLabel,
+                nightOrHyperlapseHudLabel = nightOrHyperlapseHudLabel,
                 slowMoHudLabel = slowMoHudLabel,
-                controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
+                controlsLocked = uiState.isAnyCaptureBusy,
                 onCycleFlashMode = onCycleFlashMode,
                 onToggleHighRes = onToggleHighRes,
                 onToggleSuperSteady = onToggleSuperSteady,
                 onToggleLutPanel = onToggleLutPanel,
+            )
+
+            MultiFrameCaptureProgressPill(
+                progress = uiState.multiFrameProgress,
+                isAstro = uiState.isAstroSubMode,
             )
 
             AnimatedVisibility(
@@ -374,7 +407,7 @@ private fun ViewfinderScreen(
             )
 
             PortraitControlsPanel(
-                visible = uiState.isPortraitMode && !uiState.isRecordingBusy,
+                visible = uiState.isPortraitMode && !uiState.isAnyCaptureBusy,
                 isPortraitVideo = uiState.isPortraitVideo,
                 bokehStrength = uiState.portraitBokehStrength,
                 backend = uiState.portraitBackend,
@@ -382,6 +415,25 @@ private fun ViewfinderScreen(
                 supportsStrengthControl = uiState.supportsPortraitStrengthControl,
                 onSetPortraitVideo = onSetPortraitVideo,
                 onBokehStrengthChange = onSetPortraitBokehStrength,
+            )
+
+            NightAndAstroControlsPanel(
+                visible = uiState.isNightMode && !uiState.isAnyCaptureBusy,
+                isAstroSubMode = uiState.isAstroSubMode,
+                astroStackMode = uiState.astroStackMode,
+                supportsRawDng = uiState.supportsAstroRawDng,
+                saveRawDng = uiState.saveAstroRawDng,
+                onSetAstroSubMode = onSetAstroSubMode,
+                onSelectAstroStackMode = onSelectAstroStackMode,
+                onToggleRawDng = onToggleAstroRawDng,
+            )
+
+            HyperlapseControlsPanel(
+                visible = uiState.isHyperlapseMode && !uiState.isRecordingBusy,
+                settings = uiState.hyperlapseSettings,
+                isGyroscopeAvailable = uiState.isGyroscopeAvailable,
+                onSelectSpeed = onSelectHyperlapseSpeed,
+                onToggleStabilize = onToggleHyperlapseStabilization,
             )
 
             SlowMoControlsPanel(
@@ -395,7 +447,7 @@ private fun ViewfinderScreen(
                 onSelectFps = onSelectSlowMotionFps,
             )
 
-            if (!uiState.isRecordingBusy) {
+            if (!uiState.isAnyCaptureBusy) {
                 LensSwitcherBar(
                     lenses = uiState.availableLenses,
                     activeLens = uiState.activeLens,
@@ -408,7 +460,7 @@ private fun ViewfinderScreen(
                 isShutterActive = isShutterActive,
                 shutterEnabled = shutterEnabled,
                 canSwitchFacing = uiState.canSwitchFacing,
-                controlsLocked = uiState.isRecordingBusy || uiState.isCapturing,
+                controlsLocked = uiState.isAnyCaptureBusy,
                 latestMediaUri = uiState.latestMediaUri,
                 onShutterClick = onShutterClick,
                 onSwitchFacingClick = onSwitchFacing,

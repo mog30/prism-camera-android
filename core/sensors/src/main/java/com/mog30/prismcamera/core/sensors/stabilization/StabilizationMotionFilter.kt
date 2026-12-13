@@ -3,6 +3,7 @@ package com.mog30.prismcamera.core.sensors.stabilization
 import com.mog30.prismcamera.core.sensors.gyro.GyroRingBuffer
 import com.mog30.prismcamera.core.sensors.math.Quaternion
 import kotlin.math.exp
+import kotlin.math.sqrt
 
 data class StabilizationConfig(
     val smoothingTimeConstantSec: Float = 0.24f,
@@ -43,6 +44,13 @@ class StabilizationMotionFilter(
     private var smoothedOrientation: Quaternion? = null
     private var lastCenterTimestampNs: Long = 0L
 
+    @Volatile
+    private var smoothingTimeConstantOverrideSec: Float? = null
+
+    fun setSmoothingTimeConstantOverride(tauSeconds: Float?) {
+        smoothingTimeConstantOverrideSec = tauSeconds?.coerceIn(0.05f, MAX_HYPERLAPSE_TAU_SEC)
+    }
+
     fun reset() {
         synchronized(lock) {
             smoothedOrientation = null
@@ -78,7 +86,9 @@ class StabilizationMotionFilter(
                 actualCenter
             } else {
                 val dtSec = dtNs * NANOS_TO_SECONDS
-                val alpha = (1.0 - exp(-dtSec.toDouble() / config.smoothingTimeConstantSec.toDouble()))
+                val activeTau = (smoothingTimeConstantOverrideSec ?: config.smoothingTimeConstantSec)
+                    .toDouble()
+                val alpha = (1.0 - exp(-dtSec.toDouble() / activeTau))
                     .toFloat()
                     .coerceIn(0.01f, 1f)
                 val candidate = Quaternion.slerp(prevSmoothed, actualCenter, alpha)
@@ -126,5 +136,18 @@ class StabilizationMotionFilter(
     companion object {
         private const val NANOS_TO_SECONDS = 1e-9f
         private const val MAX_FRAME_GAP_NS = 500_000_000L // 500ms
+        const val MAX_HYPERLAPSE_TAU_SEC = 1.25f
+
+        /**
+         * Scales virtual-gimbal smoothing time constant smoothly for Hyperlapse speeds (`4x..30x`)
+         * so sped-up handheld motion glides smoothly without harsh micro-jitters.
+         */
+        fun hyperlapseSmoothingTauSec(
+            baseTauSec: Float,
+            speedMultiplier: Int,
+        ): Float {
+            val mult = speedMultiplier.coerceAtLeast(1).toFloat()
+            return (baseTauSec * sqrt(mult)).coerceIn(baseTauSec, MAX_HYPERLAPSE_TAU_SEC)
+        }
     }
 }

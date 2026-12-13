@@ -19,6 +19,7 @@ import com.mog30.prismcamera.core.gl.mesh.RollingShutterMeshBuilder
 import com.mog30.prismcamera.core.gl.renderer.StabilizedOesRenderer
 import com.mog30.prismcamera.core.sensors.engine.CameraMotionSensorEngine
 import com.mog30.prismcamera.core.sensors.stabilization.StabilizationConfig
+import com.mog30.prismcamera.core.sensors.stabilization.StabilizationMotionFilter
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -59,6 +60,7 @@ class CameraGlPipeline(
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderWidth: Int = 0
     private var encoderHeight: Int = 0
+    private var lastEncoderSubmittedNs: Long = 0L
     private val stMatrix = FloatArray(16)
 
     @Volatile
@@ -81,6 +83,9 @@ class CameraGlPipeline(
 
     @Volatile
     private var portraitBokehStrength: Float = 0f
+
+    @Volatile
+    private var encoderMinFrameIntervalNs: Long = 0L
 
     override val isExternalPipelineActive: Boolean
         get() = running && (
@@ -209,6 +214,27 @@ class CameraGlPipeline(
         portraitBokehStrength = if (enabled) strength.coerceIn(0f, 1f) else 0f
     }
 
+    /**
+     * Configures Hyperlapse trajectory smoothing and GPU encoder frame cadence gating.
+     * Passing `null` or `<= 1` restores normal real-time Super-Steady smoothing and full-rate
+     * encoder submission.
+     */
+    fun setHyperlapseCaptureCadence(speedMultiplier: Int?) {
+        if (speedMultiplier != null && speedMultiplier > 1) {
+            val adaptiveTau = StabilizationMotionFilter.hyperlapseSmoothingTauSec(
+                baseTauSec = stabilizationConfig.smoothingTimeConstantSec,
+                speedMultiplier = speedMultiplier,
+            )
+            sensorEngine.motionFilter.setSmoothingTimeConstantOverride(adaptiveTau)
+            // Gate encoder submissions slightly below nominal interval (90%) so MediaRecorder's
+            // capture-rate scheduler never starves while skipping ~85-95% of redundant GPU passes.
+            encoderMinFrameIntervalNs = ((1_000_000_000L * speedMultiplier.toLong()) / 30L) * 90L / 100L
+        } else {
+            sensorEngine.motionFilter.setSmoothingTimeConstantOverride(null)
+            encoderMinFrameIntervalNs = 0L
+        }
+    }
+
     override suspend fun attachRecordingSurface(
         surface: Surface,
         width: Int,
@@ -234,6 +260,7 @@ class CameraGlPipeline(
             encoderEglSurface = created
             encoderWidth = width
             encoderHeight = height
+            lastEncoderSubmittedNs = 0L
             if (continuation.isActive) {
                 continuation.resume(created !== EGL14.EGL_NO_SURFACE)
             }
@@ -257,6 +284,7 @@ class CameraGlPipeline(
             }
             encoderWidth = 0
             encoderHeight = 0
+            lastEncoderSubmittedNs = 0L
             if (continuation.isActive) continuation.resume(Unit)
         }
         if (!posted && continuation.isActive) {
@@ -388,7 +416,11 @@ class CameraGlPipeline(
 
         // Pass 2: Active MediaRecorder video encoder surface with hardware presentation timestamp.
         if (encoderEglSurface !== EGL14.EGL_NO_SURFACE && encoderWidth > 0 && encoderHeight > 0) {
-            if (eglCore.makeCurrent(encoderEglSurface)) {
+            val minInterval = encoderMinFrameIntervalNs
+            val shouldSubmitEncoderFrame = minInterval <= 0L ||
+                lastEncoderSubmittedNs == 0L ||
+                (frameTimestampNs - lastEncoderSubmittedNs) >= minInterval
+            if (shouldSubmitEncoderFrame && eglCore.makeCurrent(encoderEglSurface)) {
                 renderer.draw(
                     viewportWidth = encoderWidth,
                     viewportHeight = encoderHeight,
@@ -399,6 +431,7 @@ class CameraGlPipeline(
                 )
                 eglCore.setPresentationTime(encoderEglSurface, frameTimestampNs)
                 eglCore.swapBuffers(encoderEglSurface)
+                lastEncoderSubmittedNs = frameTimestampNs
             }
         }
     }

@@ -4,12 +4,14 @@ import android.net.Uri
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HardwareLevel
 import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSettings
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
 import com.mog30.prismcamera.core.camera.capability.PortraitBackend
 import com.mog30.prismcamera.core.camera.capability.PortraitCapabilityResolver
 import com.mog30.prismcamera.core.camera.capability.ResolvedSlowMotionConfig
 import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
+import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureProgress
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
 import com.mog30.prismcamera.core.camera.request.FlashMode
@@ -17,6 +19,7 @@ import com.mog30.prismcamera.core.camera.session.CameraSessionState
 import com.mog30.prismcamera.core.gl.lut.BuiltInLutLibrary
 import com.mog30.prismcamera.core.gl.lut.LutFilterSpec
 import com.mog30.prismcamera.core.gl.lut.LutPreset
+import com.mog30.prismcamera.core.processing.astro.AstroStackMode
 
 enum class CameraMode(
     val label: String,
@@ -24,8 +27,10 @@ enum class CameraMode(
 ) {
     PHOTO("Photo", CaptureSessionMode.AUTO_PHOTO),
     PORTRAIT("Portrait", CaptureSessionMode.PORTRAIT_PHOTO),
+    NIGHT("Night", CaptureSessionMode.NIGHT),
     PRO_PHOTO("Pro", CaptureSessionMode.PRO_PHOTO),
     PRO_VIDEO("Pro Video", CaptureSessionMode.PRO_VIDEO),
+    HYPERLAPSE("Hyperlapse", CaptureSessionMode.HYPERLAPSE),
     SLOW_MOTION("Slow-Mo", CaptureSessionMode.SLOW_MOTION),
 }
 
@@ -42,8 +47,10 @@ data class ViewfinderUiState(
     val availableModes: List<CameraMode> = listOf(
         CameraMode.PHOTO,
         CameraMode.PORTRAIT,
+        CameraMode.NIGHT,
         CameraMode.PRO_PHOTO,
         CameraMode.PRO_VIDEO,
+        CameraMode.HYPERLAPSE,
     ),
     val selectedMode: CameraMode = CameraMode.PHOTO,
     val isPortraitVideo: Boolean = false,
@@ -51,6 +58,13 @@ data class ViewfinderUiState(
     val portraitBackend: PortraitBackend? = null,
     val portraitHasDetectedFace: Boolean = false,
     val supportsPortraitStrengthControl: Boolean = true,
+    val isAstroSubMode: Boolean = false,
+    val astroStackMode: AstroStackMode = AstroStackMode.STAR_STACK,
+    val supportsAstroRawDng: Boolean = false,
+    val saveAstroRawDng: Boolean = false,
+    val multiFrameProgress: MultiFrameCaptureProgress = MultiFrameCaptureProgress.Idle,
+    val hyperlapseSettings: HyperlapseSettings = HyperlapseSettings.DEFAULT,
+    val isGyroscopeAvailable: Boolean = false,
     val activeLutFilter: LutFilterSpec = LutFilterSpec.NONE,
     val availableLutPresets: List<LutPreset> = BuiltInLutLibrary.presets,
     val isLutPanelExpanded: Boolean = false,
@@ -89,20 +103,34 @@ data class ViewfinderUiState(
     val isPortraitMode: Boolean
         get() = selectedMode == CameraMode.PORTRAIT
 
+    val isNightMode: Boolean
+        get() = selectedMode == CameraMode.NIGHT
+
+    val isHyperlapseMode: Boolean
+        get() = selectedMode == CameraMode.HYPERLAPSE
+
     val isSlowMotionMode: Boolean
         get() = selectedMode == CameraMode.SLOW_MOTION
 
     val isVideoLikeMode: Boolean
         get() = selectedMode == CameraMode.PRO_VIDEO ||
+            selectedMode == CameraMode.HYPERLAPSE ||
             selectedMode == CameraMode.SLOW_MOTION ||
             (selectedMode == CameraMode.PORTRAIT && isPortraitVideo)
 
     val isLutAvailable: Boolean
-        get() = selectedMode != CameraMode.SLOW_MOTION
+        get() = selectedMode != CameraMode.SLOW_MOTION && selectedMode != CameraMode.NIGHT
 
     val isRecordingVideo: Boolean
         get() = recordingState is VideoRecordingState.Recording
 
     val isRecordingBusy: Boolean
         get() = recordingState !is VideoRecordingState.Idle
+
+    val isMultiFrameBusy: Boolean
+        get() = multiFrameProgress is MultiFrameCaptureProgress.Capturing ||
+            multiFrameProgress is MultiFrameCaptureProgress.Processing
+
+    val isAnyCaptureBusy: Boolean
+        get() = isRecordingBusy || isCapturing || isMultiFrameBusy
 }

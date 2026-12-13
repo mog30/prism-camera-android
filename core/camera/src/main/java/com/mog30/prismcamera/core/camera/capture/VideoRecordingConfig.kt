@@ -2,6 +2,8 @@ package com.mog30.prismcamera.core.camera.capture
 
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSettings
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSpeed
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
 import com.mog30.prismcamera.core.camera.capability.SensorPixelMode
@@ -26,6 +28,8 @@ data class VideoRecordingSpec(
     val playbackFps: Int = targetFps,
     val isSlowMotion: Boolean = false,
     val slowdownLabel: String? = null,
+    val hyperlapseCaptureFps: Double? = null,
+    val hyperlapseSpeedMultiplier: Int? = null,
     val audioBitrateBps: Int = DEFAULT_AUDIO_BITRATE_BPS,
     val audioSampleRateHz: Int = DEFAULT_AUDIO_SAMPLE_RATE_HZ,
 ) {
@@ -150,6 +154,42 @@ object VideoRecordingConfigCalculator {
             playbackFps = resolved.playbackFps,
             isSlowMotion = true,
             slowdownLabel = resolved.ratio.label,
+        )
+    }
+
+    /**
+     * Builds a Hyperlapse [VideoRecordingSpec] from HAL-reported video profiles.
+     * Always records without audio at a standard 30 FPS output timeline using
+     * `MediaRecorder.setCaptureRate(30.0 / speedMultiplier)`.
+     */
+    fun buildHyperlapseSpec(
+        logicalCamera: LogicalCameraInfo,
+        hyperlapseSettings: HyperlapseSettings,
+        deviceClockwiseDegrees: Int,
+    ): VideoRecordingSpec? {
+        val profile = logicalCamera.proCapabilities.defaultVideoProfile() ?: return null
+        val playbackFps = HyperlapseSpeed.DEFAULT_PLAYBACK_FPS
+        val codec = selectCodec(profile.size)
+        val bitrate = computeBitrateBps(profile.size, playbackFps, codec)
+        val orientationHint = OrientationCalculator.computeJpegOrientation(
+            sensorOrientationDegrees = logicalCamera.sensorOrientation,
+            deviceClockwiseDegrees = deviceClockwiseDegrees,
+            facing = logicalCamera.facing,
+        )
+
+        return VideoRecordingSpec(
+            size = profile.size,
+            targetFps = playbackFps,
+            videoBitrateBps = bitrate,
+            codec = codec,
+            orientationHintDegrees = orientationHint,
+            recordAudio = false,
+            sensorPixelMode = SensorPixelMode.DEFAULT,
+            playbackFps = playbackFps,
+            isSlowMotion = false,
+            slowdownLabel = hyperlapseSettings.speed.label,
+            hyperlapseCaptureFps = hyperlapseSettings.speed.captureRateFps(playbackFps),
+            hyperlapseSpeedMultiplier = hyperlapseSettings.speed.multiplier,
         )
     }
 }

@@ -25,6 +25,7 @@ import com.mog30.prismcamera.core.camera.capability.CameraInventory
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
 import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSettings
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.LogicalCameraInfo
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
@@ -105,6 +106,7 @@ data class ActiveSessionSnapshot(
     val slowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT,
     val resolvedSlowMotion: ResolvedSlowMotionConfig? = null,
     val portraitConfig: ResolvedPortraitConfig? = null,
+    val hyperlapseSettings: HyperlapseSettings = HyperlapseSettings.DEFAULT,
 ) {
     val isExtensionSession: Boolean
         get() = extensionSession != null
@@ -138,6 +140,9 @@ class PrismCameraController(
 
     private val _slowMotionSettings = MutableStateFlow(SlowMotionSettings.DEFAULT)
     val slowMotionSettings: StateFlow<SlowMotionSettings> = _slowMotionSettings.asStateFlow()
+
+    private val _hyperlapseSettings = MutableStateFlow(HyperlapseSettings.DEFAULT)
+    val hyperlapseSettings: StateFlow<HyperlapseSettings> = _hyperlapseSettings.asStateFlow()
 
     private val _isSuperSteadyEnabled = MutableStateFlow(false)
     val isSuperSteadyEnabled: StateFlow<Boolean> = _isSuperSteadyEnabled.asStateFlow()
@@ -174,6 +179,7 @@ class PrismCameraController(
     private var currentSessionMode: CaptureSessionMode = CaptureSessionMode.AUTO_PHOTO
     private var currentProSettings: ProCameraSettings = ProCameraSettings.AUTO
     private var currentSlowMotionSettings: SlowMotionSettings = SlowMotionSettings.DEFAULT
+    private var currentHyperlapseSettings: HyperlapseSettings = HyperlapseSettings.DEFAULT
     private var currentSuperSteadyEnabled: Boolean = false
     private var currentPortraitBokehStrength: Float = PortraitCapabilityResolver.DEFAULT_BOKEH_STRENGTH
     private var manualPortraitTapUntilUptimeMs: Long = 0L
@@ -251,7 +257,8 @@ class PrismCameraController(
         val aspectRatio = if (
             mode == CaptureSessionMode.PRO_VIDEO ||
             mode == CaptureSessionMode.SLOW_MOTION ||
-            mode == CaptureSessionMode.PORTRAIT_VIDEO
+            mode == CaptureSessionMode.PORTRAIT_VIDEO ||
+            mode == CaptureSessionMode.HYPERLAPSE
         ) {
             16f / 9f
         } else {
@@ -372,12 +379,17 @@ class PrismCameraController(
             if (
                 mode != CaptureSessionMode.PRO_VIDEO &&
                 mode != CaptureSessionMode.SLOW_MOTION &&
-                mode != CaptureSessionMode.PORTRAIT_VIDEO
+                mode != CaptureSessionMode.PORTRAIT_VIDEO &&
+                mode != CaptureSessionMode.HYPERLAPSE
             ) {
                 isVideoRecordingActive = false
                 recordingTargetSurfaces = emptyList()
             }
-            if (mode != CaptureSessionMode.PRO_VIDEO && currentSuperSteadyEnabled) {
+            if (
+                mode != CaptureSessionMode.PRO_VIDEO &&
+                mode != CaptureSessionMode.HYPERLAPSE &&
+                currentSuperSteadyEnabled
+            ) {
                 currentSuperSteadyEnabled = false
                 _isSuperSteadyEnabled.value = false
             }
@@ -415,7 +427,10 @@ class PrismCameraController(
                 (previousMode == CaptureSessionMode.PRO_VIDEO) != (mode == CaptureSessionMode.PRO_VIDEO) ||
                     (previousMode == CaptureSessionMode.SLOW_MOTION) != (mode == CaptureSessionMode.SLOW_MOTION) ||
                     (previousMode == CaptureSessionMode.PORTRAIT_PHOTO) != (mode == CaptureSessionMode.PORTRAIT_PHOTO) ||
-                    (previousMode == CaptureSessionMode.PORTRAIT_VIDEO) != (mode == CaptureSessionMode.PORTRAIT_VIDEO)
+                    (previousMode == CaptureSessionMode.PORTRAIT_VIDEO) != (mode == CaptureSessionMode.PORTRAIT_VIDEO) ||
+                    (previousMode == CaptureSessionMode.NIGHT) != (mode == CaptureSessionMode.NIGHT) ||
+                    (previousMode == CaptureSessionMode.ASTRO) != (mode == CaptureSessionMode.ASTRO) ||
+                    (previousMode == CaptureSessionMode.HYPERLAPSE) != (mode == CaptureSessionMode.HYPERLAPSE)
             val customPhotoResolutionActive = currentProSettings.photoResolution != null ||
                 currentProSettings.isHighResEnabled
 
@@ -548,6 +563,9 @@ class PrismCameraController(
                 CaptureSessionMode.SLOW_MOTION,
                 CaptureSessionMode.PORTRAIT_PHOTO,
                 CaptureSessionMode.PORTRAIT_VIDEO,
+                CaptureSessionMode.NIGHT,
+                CaptureSessionMode.ASTRO,
+                CaptureSessionMode.HYPERLAPSE,
                 -> false
             }
 
@@ -566,13 +584,24 @@ class PrismCameraController(
      */
     fun setSuperSteadyEnabled(enabled: Boolean) {
         cameraThread.executor.execute {
-            val effective = enabled && currentSessionMode == CaptureSessionMode.PRO_VIDEO
+            val allowedMode = currentSessionMode == CaptureSessionMode.PRO_VIDEO ||
+                currentSessionMode == CaptureSessionMode.HYPERLAPSE
+            val effective = enabled && allowedMode
             if (currentSuperSteadyEnabled == effective) return@execute
             currentSuperSteadyEnabled = effective
             _isSuperSteadyEnabled.value = effective
             if (isOpenRequested && cameraDevice != null && (captureSession != null || extensionSession != null)) {
                 updateRepeatingPreviewRequestLocked(sessionGeneration.get())
             }
+        }
+    }
+
+    fun updateHyperlapseSettings(transform: (HyperlapseSettings) -> HyperlapseSettings) {
+        cameraThread.executor.execute {
+            val updated = transform(currentHyperlapseSettings)
+            if (updated == currentHyperlapseSettings) return@execute
+            currentHyperlapseSettings = updated
+            _hyperlapseSettings.value = updated
         }
     }
 
@@ -1007,6 +1036,7 @@ class PrismCameraController(
                     slowMotionSettings = currentSlowMotionSettings,
                     resolvedSlowMotion = resolveSlowMotionConfigLocked(logical, lens),
                     portraitConfig = resolvePortraitConfigLocked(logical),
+                    hyperlapseSettings = currentHyperlapseSettings,
                 ),
             )
         }

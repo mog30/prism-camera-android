@@ -65,6 +65,9 @@ class CameraCapabilityInspector(
         val previewSizes = characteristics.extractPreviewSizes()
         val jpegSizes = characteristics.extractJpegSizes()
         if (previewSizes.isEmpty()) return null
+        val yuvSizes = characteristics.extractYuvSizes()
+        val supportsRaw = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in capabilities
+        val rawSizes = if (supportsRaw) characteristics.extractRawSizes() else emptyList()
 
         val fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.map { it.lower..it.upper }
@@ -157,6 +160,9 @@ class CameraCapabilityInspector(
             zoomRatioRange = zoomRange,
             supportedPreviewSizes = previewSizes,
             supportedJpegSizes = jpegSizes,
+            supportedYuvSizes = yuvSizes,
+            supportedRawSizes = rawSizes,
+            supportsRawCapture = supportsRaw && rawSizes.isNotEmpty(),
             supportedAeFpsRanges = fpsRanges,
             physicalLenses = normalizedLenses,
             defaultLens = defaultLens,
@@ -257,6 +263,22 @@ class CameraCapabilityInspector(
         val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
         val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: return emptyList()
         return jpegSizes
+            .map(CameraSize::fromAndroidSize)
+            .sortedByDescending(CameraSize::area)
+    }
+
+    private fun CameraCharacteristics.extractYuvSizes(): List<CameraSize> {
+        val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+        val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: return emptyList()
+        return yuvSizes
+            .map(CameraSize::fromAndroidSize)
+            .sortedByDescending(CameraSize::area)
+    }
+
+    private fun CameraCharacteristics.extractRawSizes(): List<CameraSize> {
+        val map = get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+        val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR) ?: return emptyList()
+        return rawSizes
             .map(CameraSize::fromAndroidSize)
             .sortedByDescending(CameraSize::area)
     }

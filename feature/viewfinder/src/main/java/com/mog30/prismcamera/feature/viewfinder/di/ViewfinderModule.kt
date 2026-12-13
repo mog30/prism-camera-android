@@ -9,10 +9,13 @@ val viewfinderModule = module {
         ViewfinderViewModel(
             cameraController = get(),
             captureEngine = get(),
+            multiFrameCaptureEngine = get(),
             videoCaptureEngine = get(),
             sensorEngine = get(),
             glPipeline = get(),
             photoPostProcessor = get(),
+            nightStackProcessor = get(),
+            astroStackProcessor = get(),
         )
     }
 }

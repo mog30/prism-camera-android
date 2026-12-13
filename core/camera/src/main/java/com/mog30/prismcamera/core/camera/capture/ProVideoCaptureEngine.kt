@@ -34,7 +34,11 @@ sealed interface VideoRecordingState {
         val targetFps: Int,
         val hasAudio: Boolean,
         val slowdownLabel: String? = null,
-    ) : VideoRecordingState
+        val hyperlapseSpeedMultiplier: Int? = null,
+    ) : VideoRecordingState {
+        val outputElapsedMs: Long
+            get() = hyperlapseSpeedMultiplier?.let { elapsedMs / it.toLong() } ?: elapsedMs
+    }
 
     data object Finalizing : VideoRecordingState
 }
@@ -96,15 +100,21 @@ class ProVideoCaptureEngine(
             val snapshot = fetchActiveSessionSnapshot()
                 ?: throw IllegalStateException("Camera session is not streaming")
 
-            val spec = if (snapshot.sessionMode == CaptureSessionMode.SLOW_MOTION) {
-                VideoRecordingConfigCalculator.buildSlowMotionSpec(
+            val spec = when (snapshot.sessionMode) {
+                CaptureSessionMode.SLOW_MOTION -> VideoRecordingConfigCalculator.buildSlowMotionSpec(
                     logicalCamera = snapshot.logicalCamera,
                     slowMotionSettings = snapshot.slowMotionSettings,
                     deviceClockwiseDegrees = deviceClockwiseDegrees,
                     activeLens = snapshot.activeLens,
                 ) ?: throw IllegalStateException("Slow-motion recording is not supported on this lens")
-            } else {
-                VideoRecordingConfigCalculator.buildSpec(
+
+                CaptureSessionMode.HYPERLAPSE -> VideoRecordingConfigCalculator.buildHyperlapseSpec(
+                    logicalCamera = snapshot.logicalCamera,
+                    hyperlapseSettings = snapshot.hyperlapseSettings,
+                    deviceClockwiseDegrees = deviceClockwiseDegrees,
+                ) ?: throw IllegalStateException("No supported video profile for Hyperlapse")
+
+                else -> VideoRecordingConfigCalculator.buildSpec(
                     logicalCamera = snapshot.logicalCamera,
                     proSettings = snapshot.proSettings,
                     deviceClockwiseDegrees = deviceClockwiseDegrees,
@@ -157,6 +167,7 @@ class ProVideoCaptureEngine(
                 targetFps = spec.targetFps,
                 hasAudio = spec.recordAudio,
                 slowdownLabel = spec.slowdownLabel,
+                hyperlapseSpeedMultiplier = spec.hyperlapseSpeedMultiplier,
             )
             startDurationTicker()
             Result.success(Unit)
@@ -224,10 +235,13 @@ class ProVideoCaptureEngine(
 
         return try {
             if (stopResult.isSuccess) {
+                val reportedDurationMs = spec.hyperlapseSpeedMultiplier?.let { speed ->
+                    (elapsedMs / speed.toLong()).coerceAtLeast(100L)
+                } ?: elapsedMs
                 val published = mediaStoreVideoSaver.publishVideo(
                     entry = entry,
                     spec = spec,
-                    durationMs = elapsedMs,
+                    durationMs = reportedDurationMs,
                 )
                 _lastRecordedVideo.value = published
                 _latestVideoUri.value = published.uri
@@ -276,6 +290,8 @@ class ProVideoCaptureEngine(
             setVideoFrameRate(spec.playbackFps)
             if (spec.isSlowMotion) {
                 setCaptureRate(spec.targetFps.toDouble())
+            } else if (spec.hyperlapseCaptureFps != null) {
+                setCaptureRate(spec.hyperlapseCaptureFps)
             }
             setVideoEncodingBitRate(spec.videoBitrateBps)
             setOrientationHint(spec.orientationHintDegrees)

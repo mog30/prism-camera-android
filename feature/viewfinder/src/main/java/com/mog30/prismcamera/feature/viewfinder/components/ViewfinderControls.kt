@@ -13,6 +13,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,6 +28,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
@@ -109,6 +112,7 @@ fun TopCameraHudBar(
     isLutSelected: Boolean,
     lutHudLabel: String?,
     portraitHudLabel: String?,
+    nightOrHyperlapseHudLabel: String?,
     slowMoHudLabel: String?,
     controlsLocked: Boolean,
     onCycleFlashMode: () -> Unit,
@@ -248,6 +252,13 @@ fun TopCameraHudBar(
                 if (portraitHudLabel != null) {
                     Text(
                         text = portraitHudLabel,
+                        style = MaterialTheme.typography.labelSmall.tabularNumbers(),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (nightOrHyperlapseHudLabel != null) {
+                    Text(
+                        text = nightOrHyperlapseHudLabel,
                         style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -437,7 +448,14 @@ fun RecordingTimerPill(
     val totalSeconds = active.elapsedMs / 1_000L
     val minutes = totalSeconds / 60L
     val seconds = totalSeconds % 60L
-    val timerText = String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    val timerText = if (active.hyperlapseSpeedMultiplier != null) {
+        val outSeconds = active.outputElapsedMs / 1_000L
+        val outMin = outSeconds / 60L
+        val outSec = outSeconds % 60L
+        String.format(Locale.US, "%02d:%02d → %02d:%02d", minutes, seconds, outMin, outSec)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
 
     Surface(
         modifier = modifier,
@@ -569,20 +587,26 @@ fun CameraModeFloatingToolbar(
             expanded = true,
             colors = toolbarColors,
             contentPadding = contentPadding,
-            modifier = modifier,
+            modifier = modifier.padding(horizontal = 12.dp),
         ) {
-            availableModes.forEach { mode ->
-                val selected = mode == selectedMode
-                ToggleButton(
-                    checked = selected,
-                    enabled = enabled,
-                    onCheckedChange = { if (!selected) onSelectMode(mode) },
-                    modifier = Modifier.semantics { role = Role.RadioButton },
-                ) {
-                    Text(
-                        text = mode.label,
-                        style = MaterialTheme.typography.labelLargeEmphasized,
-                    )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                availableModes.forEach { mode ->
+                    val selected = mode == selectedMode
+                    ToggleButton(
+                        checked = selected,
+                        enabled = enabled,
+                        onCheckedChange = { if (!selected) onSelectMode(mode) },
+                        modifier = Modifier.semantics { role = Role.RadioButton },
+                    ) {
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.labelLargeEmphasized,
+                        )
+                    }
                 }
             }
         }
@@ -591,20 +615,26 @@ fun CameraModeFloatingToolbar(
             expanded = true,
             colors = toolbarColors,
             contentPadding = contentPadding,
-            modifier = modifier,
+            modifier = modifier.padding(vertical = 12.dp),
         ) {
-            availableModes.forEach { mode ->
-                val selected = mode == selectedMode
-                ToggleButton(
-                    checked = selected,
-                    enabled = enabled,
-                    onCheckedChange = { if (!selected) onSelectMode(mode) },
-                    modifier = Modifier.semantics { role = Role.RadioButton },
-                ) {
-                    Text(
-                        text = mode.label,
-                        style = MaterialTheme.typography.labelLargeEmphasized,
-                    )
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                availableModes.forEach { mode ->
+                    val selected = mode == selectedMode
+                    ToggleButton(
+                        checked = selected,
+                        enabled = enabled,
+                        onCheckedChange = { if (!selected) onSelectMode(mode) },
+                        modifier = Modifier.semantics { role = Role.RadioButton },
+                    ) {
+                        Text(
+                            text = mode.label,
+                            style = MaterialTheme.typography.labelLargeEmphasized,
+                        )
+                    }
                 }
             }
         }

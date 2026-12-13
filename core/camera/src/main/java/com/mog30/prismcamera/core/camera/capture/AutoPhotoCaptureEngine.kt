@@ -82,7 +82,10 @@ class AutoPhotoCaptureEngine(
         if (
             sessionMode == CaptureSessionMode.PRO_VIDEO ||
             sessionMode == CaptureSessionMode.SLOW_MOTION ||
-            sessionMode == CaptureSessionMode.PORTRAIT_VIDEO
+            sessionMode == CaptureSessionMode.PORTRAIT_VIDEO ||
+            sessionMode == CaptureSessionMode.NIGHT ||
+            sessionMode == CaptureSessionMode.ASTRO ||
+            sessionMode == CaptureSessionMode.HYPERLAPSE
         ) {
             closeImageReaderLocked()
             return@SessionSurfaceProvider emptyList()

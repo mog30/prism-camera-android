@@ -70,20 +70,25 @@ object ProRequestResolver {
             )
         }
 
-        if (mode == CaptureSessionMode.PORTRAIT_PHOTO) {
+        if (
+            mode == CaptureSessionMode.PORTRAIT_PHOTO ||
+            mode == CaptureSessionMode.NIGHT ||
+            mode == CaptureSessionMode.ASTRO
+        ) {
             return ResolvedCaptureParams(
                 previewSensorPixelMode = SensorPixelMode.DEFAULT,
                 captureSensorPixelMode = SensorPixelMode.DEFAULT,
             )
         }
 
-        if (mode == CaptureSessionMode.PORTRAIT_VIDEO) {
+        if (mode == CaptureSessionMode.PORTRAIT_VIDEO || mode == CaptureSessionMode.HYPERLAPSE) {
             val defaultFps = capabilities.defaultVideoProfile()?.bestFpsRangeFor(DEFAULT_VIDEO_TARGET_FPS)
             return ResolvedCaptureParams(
                 isVideoMode = true,
                 targetFpsRange = defaultFps,
                 previewSensorPixelMode = SensorPixelMode.DEFAULT,
                 captureSensorPixelMode = SensorPixelMode.DEFAULT,
+                disableHalEis = mode == CaptureSessionMode.HYPERLAPSE && isSuperSteadyEnabled,
             )
         }
 

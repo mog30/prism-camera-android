@@ -9,6 +9,8 @@ import com.mog30.prismcamera.core.camera.capability.CameraOpticalIntrinsics
 import com.mog30.prismcamera.core.camera.capability.CameraSize
 import com.mog30.prismcamera.core.camera.capability.HighSpeedCapabilities
 import com.mog30.prismcamera.core.camera.capability.HighSpeedFilter
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSettings
+import com.mog30.prismcamera.core.camera.capability.HyperlapseSpeed
 import com.mog30.prismcamera.core.camera.capability.LensFacing
 import com.mog30.prismcamera.core.camera.capability.PhysicalLensInfo
 import com.mog30.prismcamera.core.camera.capability.PortraitBackend
@@ -20,6 +22,8 @@ import com.mog30.prismcamera.core.camera.capability.SlowMotionSettings
 import com.mog30.prismcamera.core.camera.capability.UltraHighResCapabilities
 import com.mog30.prismcamera.core.camera.capability.UltraHighResFilter
 import com.mog30.prismcamera.core.camera.capture.AutoPhotoCaptureEngine
+import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureEngine
+import com.mog30.prismcamera.core.camera.capture.MultiFrameCaptureProgress
 import com.mog30.prismcamera.core.camera.capture.ProVideoCaptureEngine
 import com.mog30.prismcamera.core.camera.capture.VideoRecordingState
 import com.mog30.prismcamera.core.camera.request.CaptureSessionMode
@@ -33,6 +37,9 @@ import com.mog30.prismcamera.core.gl.lut.LutFilterSpec
 import com.mog30.prismcamera.core.gl.lut.LutPhotoPostProcessor
 import com.mog30.prismcamera.core.gl.lut.LutPresetId
 import com.mog30.prismcamera.core.gl.pipeline.CameraGlPipeline
+import com.mog30.prismcamera.core.processing.astro.AstroStackMode
+import com.mog30.prismcamera.core.processing.astro.AstroStackProcessor
+import com.mog30.prismcamera.core.processing.night.NightStackProcessor
 import com.mog30.prismcamera.core.sensors.engine.CameraMotionSensorEngine
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -54,22 +61,29 @@ private data class LocalViewfinderState(
     val hasAudioPermission: Boolean = false,
     val activeLutFilter: LutFilterSpec = LutFilterSpec.NONE,
     val isLutPanelExpanded: Boolean = false,
+    val astroStackMode: AstroStackMode = AstroStackMode.STAR_STACK,
+    val saveAstroRawDng: Boolean = false,
+    val latestStackedPhotoUri: Uri? = null,
+    val latestStackedPhotoTimestamp: Long = 0L,
     val focusIndicator: FocusIndicatorState? = null,
     val statusMessage: String? = null,
 )
 
 /**
  * Presentation ViewModel for the viewfinder screen. Contains zero Camera2 API calls; delegates all
- * hardware discovery, session lifecycle, photo capture, Pro Video, Slow-Mo, Portrait Bokeh, and
- * Live 3D LUT processing strictly to `:core:camera`, `:core:sensors`, and `:core:gl`.
+ * hardware discovery, session lifecycle, photo/video capture, multi-frame Night/Astro stacking,
+ * Hyperlapse stabilization, Portrait Bokeh, and Live 3D LUT strictly to `:core:*` layers.
  */
 class ViewfinderViewModel(
     private val cameraController: PrismCameraController,
     private val captureEngine: AutoPhotoCaptureEngine,
+    private val multiFrameCaptureEngine: MultiFrameCaptureEngine,
     private val videoCaptureEngine: ProVideoCaptureEngine,
     private val sensorEngine: CameraMotionSensorEngine,
     private val glPipeline: CameraGlPipeline,
     private val photoPostProcessor: LutPhotoPostProcessor,
+    private val nightStackProcessor: NightStackProcessor,
+    private val astroStackProcessor: AstroStackProcessor,
 ) : ViewModel() {
 
     private val localState = MutableStateFlow(LocalViewfinderState())
@@ -77,12 +91,14 @@ class ViewfinderViewModel(
     private val pipelineMutex = Mutex()
     private var focusClearJob: Job? = null
     private var statusClearJob: Job? = null
+    private var multiFrameJob: Job? = null
 
     private var displaySurface: Surface? = null
     private var displayPreviewSize: CameraSize = CameraSize(1920, 1440)
     private var displaySurfaceWidth: Int = 0
     private var displaySurfaceHeight: Int = 0
     private var preferredPortraitVideo: Boolean = false
+    private var preferredAstroSubMode: Boolean = false
 
     @Volatile
     private var isGlPipelineActive: Boolean = false
@@ -94,17 +110,23 @@ class ViewfinderViewModel(
         viewModelScope.launch {
             cameraController.sessionState.collect { sessionState ->
                 val streaming = sessionState as? CameraSessionState.Streaming ?: return@collect
+                val mode = cameraController.sessionMode.value
+                val needsSensors = cameraController.isSuperSteadyEnabled.value ||
+                    mode == CaptureSessionMode.NIGHT ||
+                    (mode == CaptureSessionMode.HYPERLAPSE && cameraController.hyperlapseSettings.value.stabilizeTrajectory)
+                if (needsSensors) {
+                    sensorEngine.updateCameraGeometry(
+                        sensorOrientationDegrees = streaming.sensorOrientation,
+                        isFrontFacing = streaming.logicalCamera.facing == LensFacing.FRONT,
+                    )
+                }
                 if (isGlPipelineActive) {
-                    if (cameraController.isSuperSteadyEnabled.value) {
-                        sensorEngine.updateCameraGeometry(
-                            sensorOrientationDegrees = streaming.sensorOrientation,
-                            isFrontFacing = streaming.logicalCamera.facing == LensFacing.FRONT,
-                        )
-                    }
+                    val stabActive = cameraController.isSuperSteadyEnabled.value ||
+                        (mode == CaptureSessionMode.HYPERLAPSE && cameraController.hyperlapseSettings.value.stabilizeTrajectory)
                     glPipeline.updateOpticalContext(
                         intrinsics = streaming.activeLens.opticalIntrinsics,
                         zoomRatio = streaming.zoomRatio,
-                        stabilizationActive = cameraController.isSuperSteadyEnabled.value,
+                        stabilizationActive = stabActive,
                     )
                     glPipeline.updateInputBufferSize(streaming.previewSize)
                 }
@@ -143,15 +165,19 @@ class ViewfinderViewModel(
         )
     }
 
-    private val portraitStreams = combine(
+    private val portraitAndHyperlapseStreams = combine(
         cameraController.portraitBokehStrength,
         cameraController.activePortraitBackend,
         cameraController.portraitFocusMask,
-    ) { bokehStrength, backend, focusMask ->
-        PortraitStreamsSnapshot(
+        cameraController.hyperlapseSettings,
+        multiFrameCaptureEngine.progress,
+    ) { bokehStrength, backend, focusMask, hyperlapseSettings, multiFrameProgress ->
+        ExtendedModeStreamsSnapshot(
             bokehStrength = bokehStrength,
             backend = backend,
             focusMask = focusMask,
+            hyperlapseSettings = hyperlapseSettings,
+            multiFrameProgress = multiFrameProgress,
         )
     }
 
@@ -159,8 +185,8 @@ class ViewfinderViewModel(
         cameraController.inventory,
         cameraController.sessionState,
         settingsStreams,
-        portraitStreams,
-    ) { inventory, sessionState, settings, portrait ->
+        portraitAndHyperlapseStreams,
+    ) { inventory, sessionState, settings, extended ->
         PrimaryCameraStreams(
             inventory = inventory,
             sessionState = sessionState,
@@ -169,7 +195,7 @@ class ViewfinderViewModel(
             proSettings = settings.proSettings,
             slowMotionSettings = settings.slowMotionSettings,
             isSuperSteadyEnabled = settings.isSuperSteadyEnabled,
-            portrait = portrait,
+            extended = extended,
         )
     }
 
@@ -213,8 +239,10 @@ class ViewfinderViewModel(
         val availableModes = buildList {
             add(CameraMode.PHOTO)
             add(CameraMode.PORTRAIT)
+            add(CameraMode.NIGHT)
             add(CameraMode.PRO_PHOTO)
             add(CameraMode.PRO_VIDEO)
+            add(CameraMode.HYPERLAPSE)
             if (inventory?.supportsHighSpeedVideo == true) {
                 add(CameraMode.SLOW_MOTION)
             }
@@ -223,13 +251,18 @@ class ViewfinderViewModel(
         val selectedMode = when (camera.sessionMode) {
             CaptureSessionMode.AUTO_PHOTO -> CameraMode.PHOTO
             CaptureSessionMode.PORTRAIT_PHOTO, CaptureSessionMode.PORTRAIT_VIDEO -> CameraMode.PORTRAIT
+            CaptureSessionMode.NIGHT, CaptureSessionMode.ASTRO -> CameraMode.NIGHT
             CaptureSessionMode.PRO_PHOTO -> CameraMode.PRO_PHOTO
             CaptureSessionMode.PRO_VIDEO -> CameraMode.PRO_VIDEO
+            CaptureSessionMode.HYPERLAPSE -> CameraMode.HYPERLAPSE
             CaptureSessionMode.SLOW_MOTION -> CameraMode.SLOW_MOTION
         }
 
         val isPortraitMode = selectedMode == CameraMode.PORTRAIT
         val isPortraitVideo = camera.sessionMode == CaptureSessionMode.PORTRAIT_VIDEO
+        val isNightMode = selectedMode == CameraMode.NIGHT
+        val isAstroSubMode = camera.sessionMode == CaptureSessionMode.ASTRO
+        val isHyperlapseMode = selectedMode == CameraMode.HYPERLAPSE
         val isSlowMoMode = selectedMode == CameraMode.SLOW_MOTION
         val isVideoMode = selectedMode == CameraMode.PRO_VIDEO
 
@@ -239,31 +272,32 @@ class ViewfinderViewModel(
             UltraHighResCapabilities.UNSUPPORTED
         }
         val isHighResAvailable = when {
-            isSlowMoMode || isPortraitMode -> false
+            isSlowMoMode || isPortraitMode || isNightMode || isHyperlapseMode -> false
             isVideoMode -> effectiveHighRes.supportsHighResVideo
             else -> effectiveHighRes.supportsHighResPhoto
         }
         val isHighResEnabled = isHighResAvailable && camera.proSettings.isHighResEnabled
         val highResBadgeLabel = when {
-            isSlowMoMode || isPortraitMode -> null
+            isSlowMoMode || isPortraitMode || isNightMode || isHyperlapseMode -> null
             isVideoMode -> effectiveHighRes.defaultHighResVideoProfile()?.let { "${it.size.height}p" }
             else -> effectiveHighRes.primaryPhotoBadgeLabel
         }
-        val isSuperSteadyAvailable = isVideoMode && sensorEngine.isGyroscopeAvailable
+        val hasGyro = sensorEngine.isGyroscopeAvailable
+        val isSuperSteadyAvailable = isVideoMode && hasGyro
         val isSuperSteadyEnabled = isSuperSteadyAvailable && camera.isSuperSteadyEnabled
 
         val resolvedPortraitConfig = if (isPortraitMode) {
             PortraitCapabilityResolver.resolve(
                 mode = camera.sessionMode,
                 capabilities = activeLogical?.portraitCapabilities ?: PortraitBokehCapabilities.FALLBACK_ONLY,
-                bokehStrength = camera.portrait.bokehStrength,
+                bokehStrength = camera.extended.bokehStrength,
                 useSurfaceTexturePreview = local.activeLutFilter.isActive,
             )
         } else {
             null
         }
         val effectivePortraitBackend = if (isPortraitMode) {
-            camera.portrait.backend ?: resolvedPortraitConfig?.backend
+            camera.extended.backend ?: resolvedPortraitConfig?.backend
         } else {
             null
         }
@@ -285,9 +319,11 @@ class ViewfinderViewModel(
             null
         }
 
-        val usesGlPreview = !isSlowMoMode && (
+        val lutAllowed = !isSlowMoMode && !isNightMode
+        val usesGlPreview = !isSlowMoMode && !isNightMode && (
             isSuperSteadyEnabled ||
-                local.activeLutFilter.isActive ||
+                (isHyperlapseMode && camera.extended.hyperlapseSettings.stabilizeTrajectory && hasGyro) ||
+                (lutAllowed && local.activeLutFilter.isActive) ||
                 effectivePortraitBackend == PortraitBackend.GL_BOKEH_FALLBACK
             )
 
@@ -304,9 +340,15 @@ class ViewfinderViewModel(
         }
 
         val lastPhotoTs = captureEngine.lastCapturedPhoto.value?.timestampMillis ?: 0L
+        val bestPhotoUri = if (local.latestStackedPhotoUri != null && local.latestStackedPhotoTimestamp >= lastPhotoTs) {
+            local.latestStackedPhotoUri
+        } else {
+            capture.latestPhotoUri
+        }
+        val bestPhotoTs = maxOf(lastPhotoTs, local.latestStackedPhotoTimestamp)
         val useVideoThumb = capture.latestVideoUri != null &&
-            (capture.latestPhotoUri == null || capture.lastRecordedVideoTimestamp >= lastPhotoTs)
-        val latestMediaUri = if (useVideoThumb) capture.latestVideoUri else capture.latestPhotoUri
+            (bestPhotoUri == null || capture.lastRecordedVideoTimestamp >= bestPhotoTs)
+        val latestMediaUri = if (useVideoThumb) capture.latestVideoUri else bestPhotoUri
 
         val errorBanner = (camera.sessionState as? CameraSessionState.Error)?.message
 
@@ -317,13 +359,20 @@ class ViewfinderViewModel(
             availableModes = availableModes,
             selectedMode = selectedMode,
             isPortraitVideo = isPortraitVideo,
-            portraitBokehStrength = camera.portrait.bokehStrength,
+            portraitBokehStrength = camera.extended.bokehStrength,
             portraitBackend = effectivePortraitBackend,
-            portraitHasDetectedFace = isPortraitMode && camera.portrait.focusMask.hasDetectedFace,
+            portraitHasDetectedFace = isPortraitMode && camera.extended.focusMask.hasDetectedFace,
             supportsPortraitStrengthControl = supportsPortraitStrengthControl,
-            activeLutFilter = if (isSlowMoMode) LutFilterSpec.NONE else local.activeLutFilter,
+            isAstroSubMode = isAstroSubMode,
+            astroStackMode = local.astroStackMode,
+            supportsAstroRawDng = activeLogical?.supportsRawCapture == true,
+            saveAstroRawDng = local.saveAstroRawDng && activeLogical?.supportsRawCapture == true,
+            multiFrameProgress = camera.extended.multiFrameProgress,
+            hyperlapseSettings = camera.extended.hyperlapseSettings,
+            isGyroscopeAvailable = hasGyro,
+            activeLutFilter = if (lutAllowed) local.activeLutFilter else LutFilterSpec.NONE,
             availableLutPresets = BuiltInLutLibrary.presets,
-            isLutPanelExpanded = !isSlowMoMode && local.isLutPanelExpanded,
+            isLutPanelExpanded = lutAllowed && local.isLutPanelExpanded,
             activeFacing = activeFacing,
             availableLenses = availableLenses,
             activeLens = activeLens,
@@ -380,6 +429,9 @@ class ViewfinderViewModel(
 
     fun onPause() {
         isCameraResumed = false
+        multiFrameCaptureEngine.cancelActiveCapture()
+        multiFrameJob?.cancel()
+        multiFrameJob = null
         viewModelScope.launch {
             withContext(NonCancellable) {
                 pipelineMutex.withLock {
@@ -388,11 +440,13 @@ class ViewfinderViewModel(
                     }
                     videoCaptureEngine.setExternalSurfaceRouter(null)
                     captureEngine.setPhotoPostProcessor(null)
+                    glPipeline.setHyperlapseCaptureCadence(null)
                     cameraController.closeAndAwait()
                     glPipeline.stopAndRelease()
                     isGlPipelineActive = false
                     sensorEngine.stop()
                     captureEngine.closeImageReader()
+                    multiFrameCaptureEngine.closeImageReaders()
                 }
             }
         }
@@ -440,12 +494,12 @@ class ViewfinderViewModel(
     }
 
     fun onSelectLens(lens: PhysicalLensInfo) {
-        if (videoCaptureEngine.isRecordingOrBusy) return
+        if (uiState.value.isAnyCaptureBusy) return
         cameraController.switchLens(lens)
     }
 
     fun onSwitchFacing() {
-        if (videoCaptureEngine.isRecordingOrBusy) return
+        if (uiState.value.isAnyCaptureBusy) return
         cameraController.switchFacing()
     }
 
@@ -466,13 +520,23 @@ class ViewfinderViewModel(
     }
 
     fun onSelectMode(mode: CameraMode) {
-        if (videoCaptureEngine.isRecordingOrBusy) return
-        val targetSessionMode = if (mode == CameraMode.PORTRAIT && preferredPortraitVideo) {
-            CaptureSessionMode.PORTRAIT_VIDEO
-        } else {
-            mode.sessionMode
+        if (uiState.value.isAnyCaptureBusy) return
+        val targetSessionMode = when (mode) {
+            CameraMode.PORTRAIT -> if (preferredPortraitVideo) {
+                CaptureSessionMode.PORTRAIT_VIDEO
+            } else {
+                CaptureSessionMode.PORTRAIT_PHOTO
+            }
+
+            CameraMode.NIGHT -> if (preferredAstroSubMode) {
+                CaptureSessionMode.ASTRO
+            } else {
+                CaptureSessionMode.NIGHT
+            }
+
+            else -> mode.sessionMode
         }
-        if (mode == CameraMode.SLOW_MOTION) {
+        if (mode == CameraMode.SLOW_MOTION || mode == CameraMode.NIGHT) {
             localState.update { it.copy(isLutPanelExpanded = false) }
         }
         viewModelScope.launch {
@@ -483,8 +547,55 @@ class ViewfinderViewModel(
         }
     }
 
+    fun onSetAstroSubMode(isAstro: Boolean) {
+        if (uiState.value.isAnyCaptureBusy) return
+        preferredAstroSubMode = isAstro
+        val targetMode = if (isAstro) CaptureSessionMode.ASTRO else CaptureSessionMode.NIGHT
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                cameraController.setSessionMode(targetMode)
+                reconcileGlPipelineLocked(overrideMode = targetMode)
+            }
+        }
+    }
+
+    fun onSelectAstroStackMode(mode: AstroStackMode) {
+        if (uiState.value.isAnyCaptureBusy) return
+        localState.update { it.copy(astroStackMode = mode) }
+    }
+
+    fun onToggleAstroRawDng() {
+        if (uiState.value.isAnyCaptureBusy) return
+        localState.update { it.copy(saveAstroRawDng = !it.saveAstroRawDng) }
+    }
+
+    fun onCancelMultiFrameCapture() {
+        multiFrameCaptureEngine.cancelActiveCapture()
+    }
+
+    fun onSelectHyperlapseSpeed(speed: HyperlapseSpeed) {
+        if (videoCaptureEngine.isRecordingOrBusy) return
+        cameraController.updateHyperlapseSettings { it.copy(speed = speed) }
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                reconcileGlPipelineLocked()
+            }
+        }
+    }
+
+    fun onToggleHyperlapseStabilization() {
+        if (videoCaptureEngine.isRecordingOrBusy || !sensorEngine.isGyroscopeAvailable) return
+        val nextStable = !cameraController.hyperlapseSettings.value.stabilizeTrajectory
+        cameraController.updateHyperlapseSettings { it.copy(stabilizeTrajectory = nextStable) }
+        viewModelScope.launch {
+            pipelineMutex.withLock {
+                reconcileGlPipelineLocked()
+            }
+        }
+    }
+
     fun onSetPortraitVideo(isVideo: Boolean) {
-        if (videoCaptureEngine.isRecordingOrBusy || captureEngine.isCapturing.value) return
+        if (uiState.value.isAnyCaptureBusy) return
         preferredPortraitVideo = isVideo
         val targetMode = if (isVideo) {
             CaptureSessionMode.PORTRAIT_VIDEO
@@ -544,7 +655,7 @@ class ViewfinderViewModel(
 
     fun onToggleSuperSteady() {
         val state = uiState.value
-        if (!state.isSuperSteadyAvailable || videoCaptureEngine.isRecordingOrBusy || captureEngine.isCapturing.value) {
+        if (!state.isSuperSteadyAvailable || state.isAnyCaptureBusy) {
             return
         }
         val enable = !state.isSuperSteadyEnabled
@@ -558,7 +669,7 @@ class ViewfinderViewModel(
 
     fun onToggleHighRes() {
         val state = uiState.value
-        if (!state.isHighResAvailable || videoCaptureEngine.isRecordingOrBusy || captureEngine.isCapturing.value) {
+        if (!state.isHighResAvailable || state.isAnyCaptureBusy) {
             return
         }
         cameraController.setHighResEnabled(!state.isHighResEnabled)
@@ -627,21 +738,109 @@ class ViewfinderViewModel(
         val state = uiState.value
         if (!state.isStreaming) return
 
-        if (state.isVideoLikeMode) {
-            if (state.isSlowMotionMode && state.resolvedSlowMotion == null) {
-                showTransientStatus("Slow-Mo is unavailable on this lens")
-                return
+        when {
+            state.isNightMode -> {
+                if (state.multiFrameProgress is MultiFrameCaptureProgress.Capturing) {
+                    multiFrameCaptureEngine.cancelActiveCapture()
+                    return
+                }
+                if (state.isMultiFrameBusy) return
+                handleMultiFrameCapture(
+                    deviceClockwiseDegrees = deviceClockwiseDegrees,
+                    isAstro = state.isAstroSubMode,
+                    astroStackMode = state.astroStackMode,
+                    saveRawDng = state.saveAstroRawDng,
+                )
             }
-            val recordAudio = !state.isSlowMotionMode && state.hasAudioPermission
-            handleVideoShutterToggle(deviceClockwiseDegrees, recordAudio)
-        } else {
-            if (captureEngine.isCapturing.value) return
-            viewModelScope.launch {
-                captureEngine.capturePhoto(deviceClockwiseDegrees)
-                    .onFailure { error ->
-                        showTransientStatus(error.message ?: "Capture failed")
+
+            state.isVideoLikeMode -> {
+                if (state.isSlowMotionMode && state.resolvedSlowMotion == null) {
+                    showTransientStatus("Slow-Mo is unavailable on this lens")
+                    return
+                }
+                val recordAudio = !state.isSlowMotionMode && !state.isHyperlapseMode && state.hasAudioPermission
+                handleVideoShutterToggle(deviceClockwiseDegrees, recordAudio)
+            }
+
+            else -> {
+                if (captureEngine.isCapturing.value) return
+                viewModelScope.launch {
+                    captureEngine.capturePhoto(deviceClockwiseDegrees)
+                        .onFailure { error ->
+                            showTransientStatus(error.message ?: "Capture failed")
+                        }
+                }
+            }
+        }
+    }
+
+    private fun handleMultiFrameCapture(
+        deviceClockwiseDegrees: Int,
+        isAstro: Boolean,
+        astroStackMode: AstroStackMode,
+        saveRawDng: Boolean,
+    ) {
+        multiFrameJob?.cancel()
+        multiFrameJob = viewModelScope.launch {
+            val intrinsics = (cameraController.sessionState.value as? CameraSessionState.Streaming)
+                ?.activeLens
+                ?.opticalIntrinsics
+                ?: CameraOpticalIntrinsics.DEFAULT
+
+            val burstResult = multiFrameCaptureEngine.captureBurst(
+                deviceClockwiseDegrees = deviceClockwiseDegrees,
+                saveReferenceDng = isAstro && saveRawDng,
+            )
+            val burst = burstResult.getOrElse { error ->
+                if (error !is kotlinx.coroutines.CancellationException) {
+                    showTransientStatus(error.message ?: "Multi-frame capture failed")
+                }
+                return@launch
+            }
+
+            val processResult = if (isAstro) {
+                astroStackProcessor.processAndSave(
+                    burst = burst,
+                    stackMode = astroStackMode,
+                    onProgress = { stage, fraction ->
+                        multiFrameCaptureEngine.reportProcessingProgress(stage, fraction)
+                    },
+                )
+            } else {
+                nightStackProcessor.processAndSave(
+                    burst = burst,
+                    intrinsics = intrinsics,
+                    onProgress = { stage, fraction ->
+                        multiFrameCaptureEngine.reportProcessingProgress(stage, fraction)
+                    },
+                )
+            }
+
+            processResult
+                .onSuccess { saved ->
+                    localState.update {
+                        it.copy(
+                            latestStackedPhotoUri = saved.uri,
+                            latestStackedPhotoTimestamp = saved.timestampMillis,
+                        )
                     }
-            }
+                    multiFrameCaptureEngine.reportCompleted(saved.uri)
+                    val msg = when {
+                        isAstro && burst.optionalDngUri != null -> "Saved ${astroStackMode.label} + RAW DNG"
+                        isAstro -> "Saved ${astroStackMode.label}"
+                        else -> "Saved Night HDR"
+                    }
+                    showTransientStatus(msg)
+                    delay(1_200L)
+                    multiFrameCaptureEngine.resetProgress()
+                }
+                .onFailure { error ->
+                    val message = error.message ?: "Stack processing failed"
+                    multiFrameCaptureEngine.reportFailed(message)
+                    showTransientStatus(message)
+                    delay(1_500L)
+                    multiFrameCaptureEngine.resetProgress()
+                }
         }
     }
 
@@ -674,8 +873,10 @@ class ViewfinderViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        multiFrameCaptureEngine.detach()
         videoCaptureEngine.setExternalSurfaceRouter(null)
         captureEngine.setPhotoPostProcessor(null)
+        glPipeline.setHyperlapseCaptureCadence(null)
         glPipeline.stopAndRelease()
         isGlPipelineActive = false
         sensorEngine.stop()
@@ -689,6 +890,7 @@ class ViewfinderViewModel(
                 runCatching {
                     cameraController.loadInventory()
                     captureEngine.attach()
+                    multiFrameCaptureEngine.attach()
                     captureEngine.setPhotoPostProcessor(photoPostProcessor)
                     reconcileGlPipelineLocked(reattachDirectWhenInactive = true)
                     cameraController.openCamera()
@@ -727,20 +929,34 @@ class ViewfinderViewModel(
         val mode = overrideMode ?: cameraController.sessionMode.value
         val streaming = cameraController.sessionState.value as? CameraSessionState.Streaming
         val ui = uiState.value
+        val hasGyro = sensorEngine.isGyroscopeAvailable
+        val hyperlapseSettings = cameraController.hyperlapseSettings.value
 
         var superSteadyActive = (overrideSuperSteady ?: cameraController.isSuperSteadyEnabled.value) &&
             mode == CaptureSessionMode.PRO_VIDEO &&
-            sensorEngine.isGyroscopeAvailable
+            hasGyro
 
+        var hyperlapseStabActive = mode == CaptureSessionMode.HYPERLAPSE &&
+            hyperlapseSettings.stabilizeTrajectory &&
+            hasGyro
+
+        if (mode == CaptureSessionMode.HYPERLAPSE) {
+            cameraController.setSuperSteadyEnabled(hyperlapseStabActive)
+        }
+
+        val needsNightGyroPrior = mode == CaptureSessionMode.NIGHT && hasGyro
+        val lutAllowed = mode != CaptureSessionMode.SLOW_MOTION &&
+            mode != CaptureSessionMode.NIGHT &&
+            mode != CaptureSessionMode.ASTRO
         val lutFilter = localState.value.activeLutFilter
-        val lutActive = mode != CaptureSessionMode.SLOW_MOTION && lutFilter.isActive
+        val lutActive = lutAllowed && lutFilter.isActive
 
         val portraitBackend = resolvePortraitBackend(mode)
         val bokehStrength = cameraController.portraitBokehStrength.value
         val swPortraitBokehActive = mode == CaptureSessionMode.PORTRAIT_VIDEO ||
             (mode == CaptureSessionMode.PORTRAIT_PHOTO && portraitBackend == PortraitBackend.GL_BOKEH_FALLBACK)
 
-        if (superSteadyActive) {
+        if (superSteadyActive || hyperlapseStabActive || needsNightGyroPrior) {
             val sensorOrientation = streaming?.sensorOrientation ?: ui.sensorOrientation
             val isFrontFacing = (streaming?.logicalCamera?.facing ?: ui.activeFacing) == LensFacing.FRONT
             val started = sensorEngine.start(
@@ -749,12 +965,20 @@ class ViewfinderViewModel(
             )
             if (!started) {
                 superSteadyActive = false
+                hyperlapseStabActive = false
                 cameraController.setSuperSteadyEnabled(false)
-                showTransientStatus("Gyroscope unavailable for Super-Steady")
+                if (mode == CaptureSessionMode.PRO_VIDEO) {
+                    showTransientStatus("Gyroscope unavailable for Super-Steady")
+                }
             }
         } else {
             sensorEngine.stop()
         }
+
+        val glStabilizationActive = superSteadyActive || hyperlapseStabActive
+        glPipeline.setHyperlapseCaptureCadence(
+            if (mode == CaptureSessionMode.HYPERLAPSE) hyperlapseSettings.speed.multiplier else null,
+        )
 
         // Keep JPEG post-processor strictly synced with active LUT + software Portrait Photo bokeh.
         photoPostProcessor.setLutFilter(if (lutActive) lutFilter else LutFilterSpec.NONE)
@@ -765,7 +989,9 @@ class ViewfinderViewModel(
         )
 
         val needsGlPipeline = mode != CaptureSessionMode.SLOW_MOTION &&
-            (superSteadyActive || lutActive || swPortraitBokehActive)
+            mode != CaptureSessionMode.NIGHT &&
+            mode != CaptureSessionMode.ASTRO &&
+            (glStabilizationActive || lutActive || swPortraitBokehActive)
 
         if (needsGlPipeline) {
             val intrinsics = streaming?.activeLens?.opticalIntrinsics
@@ -782,7 +1008,7 @@ class ViewfinderViewModel(
             glPipeline.updateOpticalContext(
                 intrinsics = intrinsics,
                 zoomRatio = zoomRatio,
-                stabilizationActive = superSteadyActive,
+                stabilizationActive = glStabilizationActive,
             )
             glPipeline.setLutFilter(if (lutActive) lutFilter else LutFilterSpec.NONE)
             glPipeline.setPortraitBokeh(enabled = swPortraitBokehActive, strength = bokehStrength)
@@ -836,10 +1062,12 @@ class ViewfinderViewModel(
         val isSuperSteadyEnabled: Boolean,
     )
 
-    private data class PortraitStreamsSnapshot(
+    private data class ExtendedModeStreamsSnapshot(
         val bokehStrength: Float,
         val backend: PortraitBackend?,
         val focusMask: PortraitFocusMask,
+        val hyperlapseSettings: HyperlapseSettings,
+        val multiFrameProgress: MultiFrameCaptureProgress,
     )
 
     private data class PrimaryCameraStreams(
@@ -850,7 +1078,7 @@ class ViewfinderViewModel(
         val proSettings: ProCameraSettings,
         val slowMotionSettings: SlowMotionSettings,
         val isSuperSteadyEnabled: Boolean,
-        val portrait: PortraitStreamsSnapshot,
+        val extended: ExtendedModeStreamsSnapshot,
     )
 
     private data class CaptureStreamsSnapshot(
